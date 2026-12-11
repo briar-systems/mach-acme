@@ -100,8 +100,8 @@ buffer requirements.
 
 ## Dependencies
 
-The project builds with mach 7. Each dependency is pinned by the gitlink
-committed under `dep/`, at the release version `mach.toml` names:
+The project builds with mach 8. Each dependency is pinned in `mach.toml` at the
+release it names, and `mach dep pull .` realizes them under `dep/`:
 
 - `mach-std`
 - `mach-http`

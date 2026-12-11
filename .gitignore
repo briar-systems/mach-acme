@@ -8,3 +8,4 @@ test/*/out/
 .DS_Store
 .claude/
 .tools/
+/dep/
