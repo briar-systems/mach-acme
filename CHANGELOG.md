@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-12
+
+### Changed
+
+- **Breaking:** mach-json moves to `^0.2.0`. `json.find` and `challenge.status_from` take mach-json 0.2.0's `Value`, so a consumer passing values from mach-json 0.1 must move to 0.2.0 too. Values are read through mach-json's accessors (#145).
+
 ## [0.15.1] - 2026-12-11
 
 ### Changed
