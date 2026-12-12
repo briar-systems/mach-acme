@@ -207,11 +207,7 @@ fun decoded_string_valid(value: *JV.Value, maximum: usize) bool {
 }
 
 fun key_value(object: *JV.Value, index: usize) JV.Value {
-    var value: JV.Value;
-    value.kind    = JV.STRING;
-    value.str_val = key_at(object, index);
-    value.str_len = JV.value_key_len(object, index);
-    ret value;
+    ret JV.make_string(key_at(object, index), JV.value_key_len(object, index));
 }
 
 fun decoded_key_equal(first: *JV.Value, second: *JV.Value) bool {
@@ -239,12 +235,12 @@ fun validate_tree(value: *JV.Value, depth: usize, configured: Limits,
         ret false;
     }
     @count = @count + 1;
-    if (value.kind == JV.STRING) {
+    if (JV.value_kind(value) == JV.STRING) {
         ret decoded_string_valid(value, configured.max_bytes);
     }
-    if (value.kind != JV.ARRAY && value.kind != JV.OBJECT) { ret true; }
+    if (JV.value_kind(value) != JV.ARRAY && JV.value_kind(value) != JV.OBJECT) { ret true; }
     var i: usize = 0;
-    if (value.kind == JV.OBJECT) {
+    if (JV.value_kind(value) == JV.OBJECT) {
         for (i < JV.value_count(value)) {
             var first: JV.Value = key_value(value, i);
             if (!decoded_string_valid(?first, configured.max_key_bytes)) { ret false; }
@@ -324,7 +320,7 @@ pub fun parse(input: view.View, scratch: *u8, scratch_capacity: usize,
 fun key_equals(object: *JV.Value, index: usize, expected: str) bool {
     if (object == nil ||
         !memory_range.valid(object::*u8, $size_of(JV.Value)) ||
-        object.kind != JV.OBJECT ||
+        JV.value_kind(object) != JV.OBJECT ||
         index >= JV.value_count(object) || expected == nil) { ret false; }
     var key:     JV.Value                 = key_value(object, index);
     var bytes:   [128]u8;
@@ -342,7 +338,7 @@ fun key_equals(object: *JV.Value, index: usize, expected: str) bool {
 pub fun find(object: *JV.Value, expected: str) *JV.Value {
     if (object == nil ||
         !memory_range.valid(object::*u8, $size_of(JV.Value)) ||
-        object.kind != JV.OBJECT || expected == nil) { ret nil; }
+        JV.value_kind(object) != JV.OBJECT || expected == nil) { ret nil; }
     var i: usize = 0;
     for (i < JV.value_count(object)) {
         if (key_equals(object, i, expected)) { ret element(object, i); }

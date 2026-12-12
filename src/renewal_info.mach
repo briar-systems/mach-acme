@@ -221,7 +221,7 @@ fun parse_timestamp(value: view.View, output: *u64) bool {
 }
 
 fun decoded_len(value: *JV.Value, maximum: usize, output: *usize) bool {
-    if (value == nil || value.kind != JV.STRING || output == nil) { ret false; }
+    if (value == nil || JV.value_kind(value) != JV.STRING || output == nil) { ret false; }
     val result: res[usize, JE.JsonError] = JD.value_string_decode(value, nil, 0);
     if (sel result.err) { ret false; }
     val len: usize = result.ok;
@@ -274,12 +274,12 @@ pub fun parse(response: client.Response, configured: client.Limits,
         max_key_comparisons: configured.max_json_key_comparisons});
     if (!document.valid) { ret document.error; }
     var root: JV.Value = document.root;
-    if (root.kind != JV.OBJECT) {
+    if (JV.value_kind(?root) != JV.OBJECT) {
         ret problem.local_code(problem.PROTOCOL, problem.MALFORMED_JSON,
             "renewal information is not an object");
     }
     val suggested: *JV.Value = json.find(?root, "suggestedWindow");
-    if (suggested == nil || suggested.kind != JV.OBJECT) {
+    if (suggested == nil || JV.value_kind(suggested) != JV.OBJECT) {
         ret problem.local_code(problem.PROTOCOL, problem.MALFORMED_JSON,
             "renewal information has no suggested window");
     }
