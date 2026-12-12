@@ -29,8 +29,8 @@ fun limits() json.Limits {
 fun walk(value: *JV.Value, depth: usize, count: *usize, kinds: *u64) bool {
     if (value == nil || depth > MAX_DEPTH || @count >= MAX_VALUES) { ret false; }
     @count = @count + 1;
-    @kinds = @kinds | (1::u64 << value.kind::u64);
-    if (value.kind != JV.ARRAY && value.kind != JV.OBJECT) { ret true; }
+    @kinds = @kinds | (1::u64 << JV.value_kind(value)::u64);
+    if (JV.value_kind(value) != JV.ARRAY && JV.value_kind(value) != JV.OBJECT) { ret true; }
     val n: usize = JV.value_count(value);
     var i: usize = 0;
     for (i < n) {

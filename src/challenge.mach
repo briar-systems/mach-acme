@@ -93,7 +93,7 @@ pub fun kind_from_name(value: view.View) u8 {
 }
 
 fun value_equals(value: *JV.Value, expected: *u8) bool {
-    if (value == nil || value.kind != JV.STRING) { ret false; }
+    if (value == nil || JV.value_kind(value) != JV.STRING) { ret false; }
     var decoded:  [32]u8;
     val measured: res[usize, JE.JsonError] = JD.value_string_decode(value, nil, 0);
     if (sel measured.err) { ret false; }
