@@ -289,7 +289,7 @@ pub fun parse(input: view.View, scratch: *u8, scratch_capacity: usize,
     if (sel made.err) {
         ret invalid(problem.INVALID_INPUT, "json scratch allocator is invalid");
     }
-    val parsed: res[JV.Value, JE.JsonError] = JP.parse(input.data, input.len, ?allocator);
+    val parsed: res[JV.Document, JE.JsonError] = JP.parse(input.data, input.len, ?allocator);
     if (sel parsed.err) {
         if (sel parsed.err.alloc) {
             ret invalid(problem.OUTPUT_TOO_SMALL, "json scratch is too small");
@@ -299,10 +299,13 @@ pub fun parse(input: view.View, scratch: *u8, scratch_capacity: usize,
         }
         ret invalid(problem.MALFORMED_JSON, "json syntax error");
     }
-    var root:             JV.Value = parsed.ok;
-    var count:            usize    = 0;
-    var comparisons:      usize    = 0;
-    var comparison_limit: bool     = false;
+    # every block of the tree is in the caller's scratch, so the json document is
+    # never released and only its root is kept
+    var tree:             JV.Document = parsed.ok;
+    var root:             JV.Value    = @JV.document_root(?tree);
+    var count:            usize       = 0;
+    var comparisons:      usize       = 0;
+    var comparison_limit: bool        = false;
     if (!validate_tree(?root, 1, configured, ?count, ?comparisons,
         ?comparison_limit)) {
         if (comparison_limit) {

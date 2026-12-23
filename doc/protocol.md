@@ -570,7 +570,8 @@ buffer, has a bounded nonzero base64url length, and is internally consistent wit
 its error and `found` fields. Readiness, ownership, reserve, commit, release, put,
 and clear callbacks must not mutate the bound `Client` or `SignedRequest`.
 `Client.callback_owner` rejects same-thread reentrant client operations before they
-can change protocol state and serializes callback boundaries across threads.
+can change protocol state, and `Client.callback_lock` serializes callback boundaries
+across threads.
 Post-callback validation still rejects direct mutation. Such
 mutation fails closed and is never overwritten by the protocol layer.
 

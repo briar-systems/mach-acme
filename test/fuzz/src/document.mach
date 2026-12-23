@@ -59,7 +59,7 @@ pub fun answer(data: *u8, len: usize) verdict.Verdict {
     if (!walk(?root, 1, ?count, ?kinds)) {
         ret verdict.violated("json: an accepted tree breaks the depth or value limit it was held to");
     }
-    var shape: u64 = verdict.mix(1::u64 << 40, root.kind::u64);
+    var shape: u64 = verdict.mix(1::u64 << 40, JV.value_kind(?root)::u64);
     shape = verdict.mix(shape, kinds);
     ret verdict.answered(verdict.mix(shape, verdict.bucket(count)));
 }

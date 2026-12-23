@@ -14,6 +14,7 @@ use JE: json.error;
 use JV: json.value;
 use std.chrono.time;
 use std.sync.atomic;
+use std.sync.mutex;
 use std.system.os;
 use std.types.bool.bool;
 use std.types.bool.false;
@@ -414,6 +415,7 @@ pub rec Attempt[C] {
     cleanup_calls:  usize;
     owner:          *Attempt[C];
     callback_owner: i64;
+    callback_lock:  mutex.Mutex;
 }
 
 pub fun provider_valid[C](value: Provider[C]) bool {
@@ -434,24 +436,16 @@ fun attempt_ready[C](attempt: *Attempt[C]) bool {
 # rejects same-thread reentry before a nested callback can move the attempt
 fun enter[C](attempt: *Attempt[C]) bool {
     val owner: i64 = os.thread_current_id();
-    if (owner <= 0) { ret false; }
-    for {
-        var expected: i64 = atomic.load(?attempt.callback_owner);
-        if (expected == owner) { ret false; }
-        if (expected == 0 &&
-            atomic.cas(?attempt.callback_owner, ?expected, owner)) {
-            ret true;
-        }
-        if (expected != 0) {
-            os.thread_wait(?attempt.callback_owner, expected);
-        }
-    }
-    ret false;
+    if (owner <= 0)                                    { ret false; }
+    if (atomic.load(?attempt.callback_owner) == owner) { ret false; }
+    mutex.lock(?attempt.callback_lock);
+    atomic.store(?attempt.callback_owner, owner);
+    ret true;
 }
 
 fun leave[C](attempt: *Attempt[C]) {
     atomic.store(?attempt.callback_owner, 0);
-    os.thread_wake(?attempt.callback_owner);
+    mutex.unlock(?attempt.callback_lock);
 }
 
 pub fun attempt_init[C](attempt: *Attempt[C],
@@ -468,6 +462,7 @@ pub fun attempt_init[C](attempt: *Attempt[C],
     attempt.present_calls = 0;
     attempt.cleanup_calls = 0;
     attempt.owner         = attempt;
+    attempt.callback_lock = mutex.make();
     atomic.store(?attempt.callback_owner, 0);
     ret problem.none();
 }

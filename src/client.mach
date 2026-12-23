@@ -15,6 +15,7 @@ use JE: json.error;
 use JV: json.value;
 use std.net.ip;
 use std.sync.atomic;
+use std.sync.mutex;
 use std.system.os;
 use std.types.bool.bool;
 use std.types.bool.false;
@@ -111,6 +112,7 @@ pub rec Client {
     limits:         Limits;
     generation:     u64;
     callback_owner: i64;
+    callback_lock:  mutex.Mutex;
     initialized:    bool;
 }
 
@@ -354,16 +356,11 @@ fun client_same(first: Client, second: *Client) bool {
 fun callback_begin(client: *Client) bool {
     if (client == nil) { ret false; }
     val owner: i64 = os.thread_current_id();
-    if (owner <= 0) { ret false; }
-    for {
-        var expected: i64 = atomic.load(?client.callback_owner);
-        if (expected == owner) { ret false; }
-        if (expected == 0 && atomic.cas(?client.callback_owner,
-            ?expected, owner)) { ret true; }
-        if (expected != 0) {
-            os.thread_wait(?client.callback_owner, expected);
-        }
-    }
+    if (owner <= 0)                                   { ret false; }
+    if (atomic.load(?client.callback_owner) == owner) { ret false; }
+    mutex.lock(?client.callback_lock);
+    atomic.store(?client.callback_owner, owner);
+    ret true;
 }
 
 fun callback_end(client: *Client, before: Client,
@@ -371,14 +368,14 @@ fun callback_end(client: *Client, before: Client,
     val intact: bool = client_same(before, client) &&
         request_same(request_before, request) && spec_intact(request);
     atomic.store(?client.callback_owner, 0);
-    os.thread_wake(?client.callback_owner);
+    mutex.unlock(?client.callback_lock);
     ret intact;
 }
 
 fun callback_end_client(client: *Client, before: Client) bool {
     val intact: bool = client_same(before, client);
     atomic.store(?client.callback_owner, 0);
-    os.thread_wake(?client.callback_owner);
+    mutex.unlock(?client.callback_lock);
     ret intact;
 }
 
@@ -849,7 +846,7 @@ fun json_limits(configured: Limits, maximum: usize) json.Limits {
 }
 
 fun decoded_len(value: *JV.Value, maximum: usize, output: *usize) bool {
-    if (value == nil || value.kind != JV.STRING) { ret false; }
+    if (value == nil || JV.value_kind(value) != JV.STRING) { ret false; }
     val result: res[usize, JE.JsonError] = JD.value_string_decode(value, nil, 0);
     if (sel result.err) { ret false; }
     @output = result.ok;
@@ -1140,7 +1137,7 @@ pub fun parse_directory(response: Response, configured: Limits, scratch: *u8,
         usable_scratch, json_limits(configured, configured.max_response_bytes));
     if (!document.valid) { ret document.error; }
     var root: JV.Value = document.root;
-    if (root.kind != JV.OBJECT) { ret directory_error("directory is not an object"); }
+    if (JV.value_kind(?root) != JV.OBJECT) { ret directory_error("directory is not an object"); }
     val new_nonce:    *JV.Value = json.find(?root, "newNonce");
     val new_account:  *JV.Value = json.find(?root, "newAccount");
     val new_order:    *JV.Value = json.find(?root, "newOrder");
@@ -1158,7 +1155,7 @@ pub fun parse_directory(response: Response, configured: Limits, scratch: *u8,
         ret directory_error("directory endpoint is missing or invalid");
     }
     val meta: *JV.Value = json.find(?root, "meta");
-    if (meta != nil && meta.kind != JV.OBJECT) {
+    if (meta != nil && JV.value_kind(meta) != JV.OBJECT) {
         ret directory_error("directory meta is not an object");
     }
     var terms:             *JV.Value = nil;
@@ -1174,8 +1171,8 @@ pub fun parse_directory(response: Response, configured: Limits, scratch: *u8,
             !metadata_uri_value(terms, configured.max_url_bytes)) ||
             (website != nil &&
             !metadata_uri_value(website, configured.max_url_bytes)) ||
-            (external != nil && external.kind != JV.BOOL) ||
-            (caa != nil && caa.kind != JV.ARRAY)) {
+            (external != nil && JV.value_kind(external) != JV.BOOL) ||
+            (caa != nil && JV.value_kind(caa) != JV.ARRAY)) {
             ret directory_error("directory meta field has the wrong type");
         }
         if (external != nil) { external_required = JV.value_bool(external); }
@@ -1303,7 +1300,7 @@ fun parse_problem(response: Response, configured: Limits, scratch: *u8,
         ret fallback;
     }
     var root: JV.Value = document.root;
-    if (root.kind != JV.OBJECT) {
+    if (JV.value_kind(?root) != JV.OBJECT) {
         fallback.kind   = problem.PROTOCOL;
         fallback.code   = problem.MALFORMED_JSON;
         fallback.detail = "acme problem is not an object";
@@ -1315,11 +1312,11 @@ fun parse_problem(response: Response, configured: Limits, scratch: *u8,
     val instance:       *JV.Value = json.find(?root, "instance");
     val problem_status: *JV.Value = json.find(?root, "status");
     val subproblems:    *JV.Value = json.find(?root, "subproblems");
-    if (typ == nil || typ.kind != JV.STRING ||
-        (title != nil && title.kind != JV.STRING) ||
-        (detail != nil && detail.kind != JV.STRING) ||
-        (instance != nil && instance.kind != JV.STRING) ||
-        (subproblems != nil && subproblems.kind != JV.ARRAY)) {
+    if (typ == nil || JV.value_kind(typ) != JV.STRING ||
+        (title != nil && JV.value_kind(title) != JV.STRING) ||
+        (detail != nil && JV.value_kind(detail) != JV.STRING) ||
+        (instance != nil && JV.value_kind(instance) != JV.STRING) ||
+        (subproblems != nil && JV.value_kind(subproblems) != JV.ARRAY)) {
         fallback.kind   = problem.PROTOCOL;
         fallback.code   = problem.MALFORMED_JSON;
         fallback.detail = "acme problem fields have invalid types";
@@ -1348,7 +1345,7 @@ fun parse_problem(response: Response, configured: Limits, scratch: *u8,
     var i: usize = 0;
     for (i < subproblem_len) {
         val item: *JV.Value = element(subproblems, i);
-        if (item == nil || item.kind != JV.OBJECT) {
+        if (item == nil || JV.value_kind(item) != JV.OBJECT) {
             fallback.kind   = problem.PROTOCOL;
             fallback.code   = problem.MALFORMED_JSON;
             fallback.detail = "acme subproblem is not an object";
@@ -1357,9 +1354,9 @@ fun parse_problem(response: Response, configured: Limits, scratch: *u8,
         val item_type:       *JV.Value = json.find(item, "type");
         val item_detail:     *JV.Value = json.find(item, "detail");
         val item_identifier: *JV.Value = json.find(item, "identifier");
-        if (item_type == nil || item_type.kind != JV.STRING ||
-            (item_detail != nil && item_detail.kind != JV.STRING) ||
-            (item_identifier != nil && item_identifier.kind != JV.OBJECT)) {
+        if (item_type == nil || JV.value_kind(item_type) != JV.STRING ||
+            (item_detail != nil && JV.value_kind(item_detail) != JV.STRING) ||
+            (item_identifier != nil && JV.value_kind(item_identifier) != JV.OBJECT)) {
             fallback.kind   = problem.PROTOCOL;
             fallback.code   = problem.MALFORMED_JSON;
             fallback.detail = "acme subproblem fields have invalid types";
@@ -1370,8 +1367,8 @@ fun parse_problem(response: Response, configured: Limits, scratch: *u8,
         if (item_identifier != nil) {
             identifier_type  = json.find(item_identifier, "type");
             identifier_value = json.find(item_identifier, "value");
-            if (identifier_type == nil || identifier_type.kind != JV.STRING ||
-                identifier_value == nil || identifier_value.kind != JV.STRING) {
+            if (identifier_type == nil || JV.value_kind(identifier_type) != JV.STRING ||
+                identifier_value == nil || JV.value_kind(identifier_value) != JV.STRING) {
                 fallback.kind   = problem.PROTOCOL;
                 fallback.code   = problem.MALFORMED_JSON;
                 fallback.detail = "acme subproblem identifier is invalid";
@@ -1397,7 +1394,7 @@ fun parse_problem(response: Response, configured: Limits, scratch: *u8,
     }
     var parsed_status: u16 = 0;
     if (problem_status != nil) {
-        if (problem_status.kind != JV.NUMBER || JV.value_is_float(problem_status) ||
+        if (JV.value_kind(problem_status) != JV.NUMBER || JV.value_is_float(problem_status) ||
             JV.value_number(problem_status) < 100 || JV.value_number(problem_status) > 599) {
             fallback.kind   = problem.PROTOCOL;
             fallback.code   = problem.MALFORMED_JSON;
