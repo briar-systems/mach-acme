@@ -626,7 +626,7 @@ pub fun begin(protocol: *client.Client, state: *client.SignedRequest,
 }
 
 fun decoded_len(value: *JV.Value, maximum: usize, output: *usize) bool {
-    if (value == nil || value.kind != JV.STRING || output == nil) { ret false; }
+    if (value == nil || JV.value_kind(value) != JV.STRING || output == nil) { ret false; }
     val result: res[usize, JE.JsonError] = JD.value_string_decode(value, nil, 0);
     if (sel result.err) { ret false; }
     val len: usize = result.ok;
@@ -816,7 +816,7 @@ pub fun parse(action: Action, response: client.Response, account_url: view.View,
         max_key_comparisons: configured.max_json_key_comparisons});
     if (!document.valid) { ret document.error; }
     var root: JV.Value = document.root;
-    if (root.kind != JV.OBJECT) {
+    if (JV.value_kind(?root) != JV.OBJECT) {
         ret problem.local_code(problem.PROTOCOL, problem.MALFORMED_JSON,
             "account response is not an object");
     }
@@ -832,8 +832,8 @@ pub fun parse(action: Action, response: client.Response, account_url: view.View,
         ((action == CREATE || action == UPDATE_CONTACT ||
         action == AGREE_TERMS) && account_state != VALID) ||
         (action == DEACTIVATE && account_state != DEACTIVATED) ||
-        (contact != nil && contact.kind != JV.ARRAY) ||
-        (agreed != nil && agreed.kind != JV.BOOL)) {
+        (contact != nil && JV.value_kind(contact) != JV.ARRAY) ||
+        (agreed != nil && JV.value_kind(agreed) != JV.BOOL)) {
         ret problem.local_code(problem.PROTOCOL, problem.MALFORMED_JSON,
             "account response has invalid fields");
     }

@@ -17,6 +17,8 @@ use A:  std.allocator;
 use F:  std.allocator.fixed;
 use fs: std.filesystem;
 use IO: std.io.error;
+use std.io.stream;
+use std.sync.mutex;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
@@ -194,19 +196,19 @@ pub fun read_document(path: str, kind: DocumentKind, buffer: *u8,
         ret storage_error(problem.INVALID_INPUT,
             "invalid durable document read");
     }
-    val opened: res[fs.File, IO.Error] = fs.open(path);
+    val opened: res[stream.File, IO.Error] = fs.open(path);
     if (sel opened.err) {
         ret storage_error(problem.STORAGE_FAILED,
             "durable document could not be opened");
     }
-    var file:    fs.File = opened.ok;
-    var total:   usize   = 0;
-    var reading: bool    = true;
+    var file:    stream.File = opened.ok;
+    var total:   usize       = 0;
+    var reading: bool        = true;
     for (reading) {
-        val received: res[usize, IO.Error] = fs.read(file,
+        val received: res[usize, IO.Error] = stream.read(file,
             ?buffer[total], capacity - total);
         if (sel received.err) {
-            fs.close(?file);
+            stream.close(?file);
             ret storage_error(problem.STORAGE_FAILED,
                 "durable document could not be read");
         }
@@ -217,7 +219,7 @@ pub fun read_document(path: str, kind: DocumentKind, buffer: *u8,
             if (total == capacity) { reading = false; }
         }
     }
-    fs.close(?file);
+    stream.close(?file);
     if (total < HEADER_BYTES) {
         ret storage_error(problem.STORAGE_FAILED,
             "durable document is truncated");
@@ -1058,6 +1060,7 @@ pub fun open_store(store: *Store, account_path: str,
     store.ready_flag                  = true;
     store.gate.initialized            = false;
     store.gate.callback_owner         = 0;
+    store.gate.callback_lock          = mutex.make();
     val account_loaded: problem.Error = load_kind(store, DOC_ACCOUNT);
     if (problem.failed(account_loaded)) {
         store.ready_flag = false;

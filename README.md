@@ -100,7 +100,7 @@ buffer requirements.
 
 ## Dependencies
 
-The project builds with mach 8. Each dependency is pinned in `mach.toml` at the
+The project builds with mach 8.23.0 or later. Each dependency is pinned in `mach.toml` at the
 release it names, and `mach dep pull .` realizes them under `dep/`:
 
 - `mach-std`

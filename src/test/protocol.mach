@@ -28,6 +28,7 @@ use std.allocator.fixed;
 use std.chrono.time;
 use fs: std.filesystem;
 use IO: std.io.error;
+use std.io.stream;
 use std.runtime;
 use std.sync.atomic;
 use std.sync.thread;
@@ -2316,14 +2317,14 @@ fun account_store_persist(value: *AccountStore) bool {
 #[testing]
 fun account_store_reload(value: *AccountStore) bool {
     if (!value.persistent || !file_exists(value.path)) { ret true; }
-    val opened: res[fs.File, IO.Error] = fs.open(value.path);
+    val opened: res[stream.File, IO.Error] = fs.open(value.path);
     if (sel opened.err) { ret false; }
-    var file:     fs.File = opened.ok;
+    var file:     stream.File = opened.ok;
     var record:   [49]u8;
-    var position: usize   = 0;
-    var valid:    bool    = true;
+    var position: usize       = 0;
+    var valid:    bool        = true;
     for (position < 48 && valid) {
-        val read: res[usize, IO.Error] = fs.read(file,
+        val read: res[usize, IO.Error] = stream.read(file,
             ?record[position], 48 - position);
         if (sel read.err) { valid = false; }
         if (sel read.ok) {
@@ -2333,11 +2334,11 @@ fun account_store_reload(value: *AccountStore) bool {
         }
     }
     if (valid) {
-        val extra: res[usize, IO.Error] = fs.read(file, ?record[48], 1);
+        val extra: res[usize, IO.Error] = stream.read(file, ?record[48], 1);
         valid = (sel extra.ok) &&
             extra.ok == 0;
     }
-    fs.close(?file);
+    stream.close(?file);
     if (!valid || position != 48 || !equal(?record[0], "MACACME1", 8) ||
         disk_u64_read(?record[0], 40) != disk_checksum(?record[0], 40) ||
         (record[8] & ~7) != 0) { ret false; }
@@ -4657,23 +4658,23 @@ test certificate__key_and_chain_replacement {
 
 #[testing]
 fun read_raw(path: *u8, buffer: *u8, capacity: usize, len: *usize) bool {
-    val opened: res[fs.File, IO.Error] = fs.open(path);
+    val opened: res[stream.File, IO.Error] = fs.open(path);
     if (sel opened.err) { ret false; }
-    var file:    fs.File = opened.ok;
-    var total:   usize   = 0;
-    var reading: bool    = true;
+    var file:    stream.File = opened.ok;
+    var total:   usize       = 0;
+    var reading: bool        = true;
     for (reading) {
-        val received: res[usize, IO.Error] = fs.read(file, ?buffer[total],
+        val received: res[usize, IO.Error] = stream.read(file, ?buffer[total],
             capacity - total);
         if (sel received.err) {
-            fs.close(?file);
+            stream.close(?file);
             ret false;
         }
         val count: usize = received.ok;
         if (count == 0 || total + count == capacity) { reading = false; }
         total = total + count;
     }
-    fs.close(?file);
+    stream.close(?file);
     @len = total;
     ret true;
 }
@@ -4683,8 +4684,14 @@ test file_store__document_format {
     var locked_bytes: [512]u8;
     var backup_bytes: [512]u8;
     if (!unique_path(?path_bytes[0], 512, "mach-acme-document")
-        || !unique_path(?locked_bytes[0], 512, "mach-acme-preserve")
+        || !unique_path(?locked_bytes[0], 512,
+        "mach-acme-preserve-in-a-directory-named-past-the-path-reserve-of-a-write")
         || !unique_path(?backup_bytes[0], 512, "mach-acme-backup")) { ret 99; }
+    # the preserved document's parent directory is longer than the reserve
+    val dir_len:   usize = str_len(?locked_bytes[0]);
+    var dir_bytes: [512]u8;
+    copy(?dir_bytes[0], ?locked_bytes[0], dir_len + 1);
+    copy(?locked_bytes[dir_len], "/doc", 5);
     val path:     *u8 = ?path_bytes[0];
     val locked:   *u8 = ?locked_bytes[0];
     val backup:   *u8 = ?backup_bytes[0];
@@ -4800,6 +4807,7 @@ test file_store__document_format {
     fs.remove_file(path);
     fs.remove_file(backup);
     fs.remove_file(locked);
+    fs.remove_dir(?dir_bytes[0]);
     ret 0;
 }
 

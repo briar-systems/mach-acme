@@ -9,6 +9,7 @@ use acme.problem;
 use crypto.contracts;
 use crypto.hash;
 use std.sync.atomic;
+use std.sync.mutex;
 use std.system.os;
 use std.types.bool.bool;
 use std.types.bool.false;
@@ -117,6 +118,7 @@ pub def LoadCertificateFun:  fun(ptr, view.View, *CertificateSnapshot) Status;
 
 pub rec Gate {
     callback_owner:     i64;
+    callback_lock:      mutex.Mutex;
     last_token:         u64;
     active_transaction: Transaction;
     active_digest:      [32]u8;
@@ -409,26 +411,18 @@ fun manager_intact(manager: *Manager, before: ManagerGuard) bool {
 fun enter(manager: *Manager) bool {
     if (!manager_ready(manager)) { ret false; }
     val owner: i64 = os.thread_current_id();
-    if (owner <= 0) { ret false; }
-    for {
-        var expected: i64 = atomic.load(?manager.gate.callback_owner);
-        if (expected == owner) { ret false; }
-        if (expected == 0 && atomic.cas(?manager.gate.callback_owner,
-            ?expected, owner)) {
-            if (gate_state_valid(manager)) { ret true; }
-            atomic.store(?manager.gate.callback_owner, 0);
-            os.thread_wake(?manager.gate.callback_owner);
-            ret false;
-        }
-        if (expected != 0) {
-            os.thread_wait(?manager.gate.callback_owner, expected);
-        }
-    }
+    if (owner <= 0)                                         { ret false; }
+    if (atomic.load(?manager.gate.callback_owner) == owner) { ret false; }
+    mutex.lock(?manager.gate.callback_lock);
+    atomic.store(?manager.gate.callback_owner, owner);
+    if (gate_state_valid(manager)) { ret true; }
+    leave(manager);
+    ret false;
 }
 
 fun leave(manager: *Manager) {
     atomic.store(?manager.gate.callback_owner, 0);
-    os.thread_wake(?manager.gate.callback_owner);
+    mutex.unlock(?manager.gate.callback_lock);
 }
 
 fun storage_error(code: problem.Code, detail: *u8) problem.Error {
@@ -632,16 +626,17 @@ pub fun init_manager(manager: *Manager, value: Store) problem.Error {
         ret problem.local_code(problem.STORAGE, problem.INVALID_INPUT,
             "invalid account store");
     }
-    var expected: i64 = atomic.load(?value.gate.callback_owner);
-    if (expected == owner || (expected != 0 && !value.gate.initialized)) {
+    val holder: i64 = atomic.load(?value.gate.callback_owner);
+    if (holder == owner || (holder != 0 && !value.gate.initialized)) {
         ret problem.local_code(problem.STORAGE, problem.INVALID_INPUT,
             "account store gate is initializing");
     }
     if (!value.gate.initialized) {
-        if (!atomic.cas(?value.gate.callback_owner, ?expected, owner)) {
+        if (!mutex.try_lock(?value.gate.callback_lock)) {
             ret problem.local_code(problem.STORAGE, problem.INVALID_INPUT,
                 "account store gate is initializing");
         }
+        atomic.store(?value.gate.callback_owner, owner);
         value.gate.last_token                    = 0;
         value.gate.active_transaction.owner      = nil;
         value.gate.active_transaction.token      = 0;
@@ -668,7 +663,7 @@ pub fun init_manager(manager: *Manager, value: Store) problem.Error {
         value.gate.load_certificate  = value.load_certificate;
         value.gate.initialized       = true;
         atomic.store(?value.gate.callback_owner, 0);
-        os.thread_wake(?value.gate.callback_owner);
+        mutex.unlock(?value.gate.callback_lock);
     }
     if (!gate_same(value.gate, value)) {
         ret problem.local_code(problem.STORAGE, problem.INVALID_INPUT,
