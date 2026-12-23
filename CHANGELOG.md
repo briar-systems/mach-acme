@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-22
+
+### Changed
+
+- **Breaking:** the std dependency moves to `^11.0.0`, so a project that also depends on std moves with it. Building needs mach 8.23.0 or later.
+- **Breaking:** `client.Client`, `storage.Gate` and `challenge.Attempt` have a new field `callback_lock`, a `std.sync.mutex.Mutex` where zero is unlocked. A storage provider that resets a `Gate` by hand resets it with `callback_owner`.
+- **Breaking:** `json.find`, `json.Document.root` and `challenge.status_from` use the `Value` of json 0.5.
+- crypto `^0.31.0`, json `^0.5.0`, http `^0.27.0`, encoding `^0.2.0` are required.
+
 ## [0.16.0] - 2026-12-12
 
 ### Changed
