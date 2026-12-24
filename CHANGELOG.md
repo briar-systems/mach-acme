@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-24
+
+### Changed
+
+- **Breaking:** http `^0.28.0` is required, so a project that also depends on http moves with it.
+
 ## [0.17.0] - 2026-12-22
 
 ### Changed
