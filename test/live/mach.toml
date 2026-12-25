@@ -50,8 +50,8 @@ pin = "06c6205c680a0edf0b1515aef97b3260d2f4ac62"
 
 [dep.http]
 git = "https://github.com/briar-systems/mach-http"
-version = "^0.30.0"
-pin = "366ff9a23d49b640879312e9f00d5279518ab0f0"
+version = "^0.32.0"
+pin = "a35cd308c2aab8a3457e1e0d4b366792dbffbd95"
 
 [dep.encoding]
 git = "https://github.com/briar-systems/mach-encoding"
