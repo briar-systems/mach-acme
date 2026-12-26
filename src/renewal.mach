@@ -41,7 +41,8 @@ pub rec Policy {
 }
 
 # ninety-day certificates are the common case, so a thirty-day lead and a
-# spread of a day keep a fleet from renewing in lockstep
+# spread of a day keep a fleet from renewing in lockstep. a certificate that
+# does not live that long is renewed on a shorter lead, which `lead` tells
 pub fun policy_default() Policy {
     ret Policy{renew_before_seconds: 2592000, min_retry_seconds: 300,
         max_retry_seconds:      86400, jitter_seconds: 86400, max_attempts: 12,
@@ -90,7 +91,9 @@ pub fun no_observer() Observer {
 
 # one certificate's renewal state. it is derived entirely from the durable
 # certificate record plus the policy, so a restart reconstructs it rather than
-# needing its own durable copy.
+# needing its own durable copy. what it remembers beyond that is only how lately
+# the certificate was obtained, so a row of them that are each due at once is
+# slowed down.
 pub rec Schedule {
     policy:          Policy;
     storage_key:     view.View;
@@ -101,6 +104,12 @@ pub rec Schedule {
     attempts:        usize;
     state:           State;
     started:         bool;
+    # when this schedule obtained the certificate, or zero for one it was given
+    renewed_unix: u64;
+    # whether the certificate was due as it was obtained, and how many in a row
+    # before it were
+    held:    bool;
+    hurried: usize;
 }
 
 fun renewal_error(code: problem.Code, detail: str) problem.Error {
@@ -144,6 +153,38 @@ fun add_saturating(value: u64, delta: u64) u64 {
     ret value + delta;
 }
 
+# let's encrypt recommends renewing with a third of the total lifetime left, and
+# halfway through it when the certificate is valid for under ten days
+# (https://letsencrypt.org/docs/integration-guide/, "when to renew")
+val SHORT_LIVED_SECONDS: u64 = 864000;
+
+# the lead in force: how long before expiry the certificate is renewed when the
+# authority gives no advice. it is the policy's own, unless that is more than the
+# recommended part of the certificate's lifetime. it is also shorter than what
+# the lifetime leaves after the tolerated clock skew, so a clock that is ahead by
+# that much still finds a certificate new when it was just issued.
+# ---
+# value: the schedule
+# ret:   the lead in seconds, or zero for a schedule that has not begun
+pub fun lead(value: *Schedule) u64 {
+    if (!schedule_ready(value)) { ret 0; }
+    val lifetime: u64 = value.not_after_unix - value.not_before_unix;
+    val skew:     u64 = value.policy.max_clock_skew_seconds;
+    if (skew >= lifetime) { ret 0; }
+
+    var longest: u64 = lifetime / 3;
+    if (lifetime < SHORT_LIVED_SECONDS) { longest = lifetime / 2; }
+    if (longest >= lifetime - skew)     { longest = lifetime - skew - 1; }
+    if (value.policy.renew_before_seconds < longest) {
+        ret value.policy.renew_before_seconds;
+    }
+    ret longest;
+}
+
+fun inside_lead(value: *Schedule, now_unix: u64) bool {
+    ret due(now_unix, value.not_after_unix, lead(value));
+}
+
 # the authority's window wins when it is usable, because it is the only party
 # that knows about a mass revocation. it is still clamped to the certificate's
 # own lifetime, so a wild suggestion cannot schedule a renewal after expiry or
@@ -160,22 +201,28 @@ fun target_time(value: *Schedule, advice: renewal_info.Window,
             ret start + bounded_random(source, finish - start);
         }
     }
-    # without usable advice, renew a policy-defined lead before expiry and
-    # spread the fleet with jitter
-    var target: u64 = value.not_before_unix;
-    if (value.not_after_unix > value.policy.renew_before_seconds) {
-        target = value.not_after_unix - value.policy.renew_before_seconds;
-    }
-    if (target < value.not_before_unix) { target = value.not_before_unix; }
-    val spread: u64 = bounded_random(source, value.policy.jitter_seconds);
-    var chosen: u64 = add_saturating(target, spread);
-    if (chosen >= value.not_after_unix) {
-        chosen = value.not_after_unix - 1;
-        if (value.not_after_unix == 0) { chosen = 0; }
-    }
+    # without usable advice, renew the lead in force before expiry and spread the
+    # fleet with jitter. the jitter takes at most half of the lead, which leaves
+    # the other half for the renewal and its retries.
+    val before: u64 = lead(value);
+    var spread: u64 = value.policy.jitter_seconds;
+    if (spread > before / 2) { spread = before / 2; }
+    val chosen: u64 = value.not_after_unix - before +
+        bounded_random(source, spread);
+    if (chosen >= value.not_after_unix) { ret value.not_after_unix - 1; }
     ret chosen;
 }
 
+# starts the schedule of one certificate. beginning again on the schedule that
+# just renewed it keeps the memory of that renewal, which is what slows down a
+# row of certificates that are each due as they are issued.
+# ---
+# value:           the schedule
+# policy:          the caller's policy
+# storage_key:     the certificate's name in storage, borrowed
+# not_before_unix: when the certificate becomes valid
+# not_after_unix:  when it expires
+# ret:             none, or INVALID_INPUT with the schedule untouched
 pub fun begin(value: *Schedule, policy: Policy, storage_key: view.View,
     not_before_unix: u64, not_after_unix: u64) problem.Error {
     if (value == nil || !memory_range.valid(value::*u8, $size_of(Schedule)) ||
@@ -183,6 +230,17 @@ pub fun begin(value: *Schedule, policy: Policy, storage_key: view.View,
         !memory_range.valid(storage_key.data, storage_key.len) ||
         storage_key.len == 0 || not_after_unix <= not_before_unix) {
         ret renewal_error(problem.INVALID_INPUT, "invalid renewal schedule");
+    }
+    if (value.started && value.state == RENEWED) {
+        if (value.held) { value.hurried = value.hurried + 1; }
+        or              { value.hurried = 0; }
+        value.held = false;
+    }
+    or (!value.started || value.not_before_unix != not_before_unix ||
+        value.not_after_unix != not_after_unix) {
+        value.renewed_unix = 0;
+        value.held         = false;
+        value.hurried      = 0;
     }
     value.policy          = policy;
     value.storage_key     = storage_key;
@@ -194,6 +252,22 @@ pub fun begin(value: *Schedule, policy: Policy, storage_key: view.View,
     value.state           = IDLE;
     value.started         = true;
     ret problem.none();
+}
+
+# the earliest a certificate that is already due may be renewed. it is now,
+# unless this schedule has only just obtained the certificate: an authority whose
+# every window says now, or whose certificates are past their lead as they are
+# issued, would otherwise be asked again without a pause. the wait doubles with
+# each such certificate in a row, as it does for failures.
+fun earliest(value: *Schedule, now_unix: u64) u64 {
+    if (value.renewed_unix == 0) { ret now_unix; }
+    var elapsed: u64 = 0;
+    if (now_unix > value.renewed_unix) {
+        elapsed = now_unix - value.renewed_unix;
+    }
+    val wait: u64 = backoff(value.policy, value.hurried + 1);
+    if (elapsed >= wait) { ret now_unix; }
+    ret add_saturating(now_unix, wait - elapsed);
 }
 
 # recomputes the next run from the certificate's lifetime and the authority's
@@ -211,13 +285,18 @@ pub fun plan(value: *Schedule, advice: renewal_info.Window, source: Random,
     }
     value.last_seen_unix = now_unix;
     value.next_run_unix  = target_time(value, advice, source);
-    if (value.next_run_unix <= now_unix ||
-        due(now_unix, value.not_after_unix,
-        value.policy.renew_before_seconds)) {
-        value.next_run_unix = now_unix;
+    if (value.next_run_unix > now_unix && !inside_lead(value, now_unix)) {
+        value.held = false;
+        transition(observer, value, SCHEDULED, problem.none());
+        ret problem.none();
+    }
+
+    value.next_run_unix = earliest(value, now_unix);
+    if (value.next_run_unix == now_unix) {
         transition(observer, value, DUE, problem.none());
         ret problem.none();
     }
+    value.held = true;
     transition(observer, value, SCHEDULED, problem.none());
     ret problem.none();
 }
@@ -239,10 +318,10 @@ pub fun ready(value: *Schedule, now_unix: u64) bool {
     # instant that was planned, so a certificate inside its renewal lead is
     # due even if the clock drifted back a little. a schedule that is backing
     # off is excluded, because otherwise an expiring certificate that keeps
-    # failing would retry without pause.
-    if (value.state != RETRYING &&
-        due(now_unix, value.not_after_unix,
-        value.policy.renew_before_seconds)) { ret true; }
+    # failing would retry without pause. one whose certificate is held back for
+    # being due as it was issued waits for the same reason.
+    if (value.state != RETRYING && !value.held &&
+        inside_lead(value, now_unix)) { ret true; }
     ret now_unix >= value.next_run_unix;
 }
 
@@ -270,6 +349,7 @@ pub fun succeeded(value: *Schedule, now_unix: u64,
             "renewal schedule is not running");
     }
     value.last_seen_unix = now_unix;
+    value.renewed_unix   = now_unix;
     value.next_run_unix  = 0;
     transition(observer, value, RENEWED, problem.none());
     ret problem.none();
@@ -397,7 +477,7 @@ test schedule__advice_lifetime_skew_budgets {
         on_transition: record};
     val key: view.View = view.view("issue.example.com", 17);
 
-    # without advice, renewal lands a policy lead before expiry
+    # without advice, renewal lands the lead before expiry
     var schedule: Schedule;
     if (problem.failed(begin(?schedule, policy, key, issued, expires))) {
         ret 1;
@@ -534,11 +614,11 @@ test schedule__advice_lifetime_skew_budgets {
     # backing off is not selected before its delay elapses
     var fleet: [3]Schedule;
     if (problem.failed(begin(?fleet[0], policy, key, issued,
-        issued + 60 * day)) ||
+        issued + 42 * day)) ||
         problem.failed(begin(?fleet[1], policy, key, issued,
         issued + 40 * day)) ||
         problem.failed(begin(?fleet[2], policy, key, issued,
-        issued + 80 * day))) { ret 31; }
+        issued + 44 * day))) { ret 31; }
     val fleet_now: u64   = issued + 30 * day;
     var i:         usize = 0;
     for (i < 3) {
@@ -555,7 +635,7 @@ test schedule__advice_lifetime_skew_budgets {
         no_observer()))) { ret 34; }
     # the urgent one is now backing off, so the next most urgent runs instead
     val second: *Schedule = select_next(?fleet[0], 3, fleet_now);
-    if (second == nil || second.not_after_unix != issued + 60 * day) {
+    if (second == nil || second.not_after_unix != issued + 42 * day) {
         ret 35;
     }
     # once its backoff elapses the urgent certificate regains priority
@@ -578,8 +658,8 @@ test schedule__advice_lifetime_skew_budgets {
         ret 39;
     }
 
-    # a policy may be as long as the caller likes, and a lead past the whole
-    # lifetime makes the certificate due
+    # a policy may be as long as the caller likes. a tolerance past the whole
+    # lifetime leaves no lead, and the certificate is renewed when it expires
     var long: Policy = policy;
     long.renew_before_seconds   = 0xffffffffffffffff;
     long.max_retry_seconds      = 0xffffffffffffffff;
@@ -590,11 +670,193 @@ test schedule__advice_lifetime_skew_budgets {
     if (problem.failed(begin(?restarted, long, key, issued, expires)) ||
         problem.failed(plan(?restarted, renewal_info.empty_window(),
         Random{ctx: (?late)::ptr, next: fixed_random}, issued,
-        no_observer())) || restarted.state != DUE ||
-        problem.failed(start(?restarted, issued, no_observer())) ||
+        no_observer())) || restarted.state != SCHEDULED ||
+        lead(?restarted) != 0 || restarted.next_run_unix != expires - 1 ||
+        problem.failed(start(?restarted, expires, no_observer())) ||
         problem.failed(failed(?restarted, problem.none(),
-        Random{ctx: (?late)::ptr, next: fixed_random}, issued,
+        Random{ctx: (?late)::ptr, next: fixed_random}, expires,
         no_observer())) || restarted.state != RETRYING ||
         restarted.next_run_unix != 0xffffffffffffffff) { ret 40; }
+    ret 0;
+}
+
+# when a schedule planned at issue first says to renew, found by halving. what it
+# answers at one instant holds at every later one.
+#[testing]
+fun first_ready(schedule: *Schedule, from: u64, until: u64) u64 {
+    var low:  u64 = from;
+    var high: u64 = until;
+    for (low < high) {
+        val middle: u64 = low + (high - low) / 2;
+        if (ready(schedule, middle)) { high = middle; }
+        or                           { low = middle + 1; }
+    }
+    ret low;
+}
+
+#[testing]
+rec Lifetime {
+    seconds: u64;
+    lead:    u64;
+}
+
+test lead__held_to_a_part_of_the_lifetime {
+    val day:    u64         = 86400;
+    val issued: u64         = 1700000000;
+    val key:    view.View   = view.view("issue.example.com", 17);
+    var source: FixedRandom;
+    val random: Random      = Random{ctx: (?source)::ptr, next: fixed_random};
+    val cases:  [5]Lifetime = [5]Lifetime{
+        Lifetime{seconds: 90 * day, lead: 30 * day},
+        Lifetime{seconds: 45 * day, lead: 15 * day},
+        Lifetime{seconds: 10 * day, lead: 288000},
+        Lifetime{seconds: 6 * day, lead: 3 * day},
+        Lifetime{seconds: 3600, lead: 1800}
+    };
+
+    # the default lead is thirty days, and its jitter is a day
+    val policy: Policy = policy_default();
+    var i:      usize  = 0;
+    for (i < 5) {
+        val expires:  u64 = issued + cases[i].seconds;
+        val held:     u64 = cases[i].lead;
+        var schedule: Schedule;
+        source.value = 0;
+        if (problem.failed(begin(?schedule, policy, key, issued, expires)) ||
+            problem.failed(plan(?schedule, renewal_info.empty_window(),
+            random, issued, no_observer()))) { ret 1; }
+        if (schedule.state != SCHEDULED || lead(?schedule) != held ||
+            schedule.next_run_unix != expires - held) { ret (10 + i)::i32; }
+        if (first_ready(?schedule, issued, expires) != expires - held) {
+            ret (20 + i)::i32;
+        }
+
+        # a clock ahead by all that the policy tolerates changes nothing
+        val ahead: u64 = issued + policy.max_clock_skew_seconds;
+        if (problem.failed(plan(?schedule, renewal_info.empty_window(),
+            random, ahead, no_observer())) || schedule.state != SCHEDULED ||
+            ready(?schedule, ahead)) { ret (30 + i)::i32; }
+
+        # and the longest jitter leaves half of the lead for the renewal itself
+        var late: u64 = 0;
+        for (late < 200) {
+            source.value = late * 997;
+            if (problem.failed(plan(?schedule, renewal_info.empty_window(),
+                random, issued, no_observer())) ||
+                schedule.next_run_unix < expires - held ||
+                schedule.next_run_unix > expires - held / 2) {
+                ret (40 + i)::i32;
+            }
+            late = late + 1;
+        }
+        i = i + 1;
+    }
+
+    # a lead that fits is the lead
+    var fits: Policy = policy;
+    fits.renew_before_seconds = 2 * day;
+    fits.jitter_seconds       = 0;
+    var short: Schedule;
+    if (problem.failed(begin(?short, fits, key, issued, issued + 6 * day)) ||
+        problem.failed(plan(?short, renewal_info.empty_window(), random,
+        issued, no_observer())) || lead(?short) != 2 * day ||
+        short.next_run_unix != issued + 4 * day ||
+        first_ready(?short, issued, issued + 6 * day) != issued + 4 * day) {
+        ret 50;
+    }
+
+    # a tolerance longer than the rest of the lifetime shortens the lead, so a
+    # clock that far ahead still finds the certificate new
+    var loose: Policy = policy;
+    loose.max_clock_skew_seconds = 3000;
+    var hour: Schedule;
+    if (problem.failed(begin(?hour, loose, key, issued, issued + 3600)) ||
+        problem.failed(plan(?hour, renewal_info.empty_window(), random,
+        issued + 3000, no_observer())) || hour.state != SCHEDULED ||
+        ready(?hour, issued + 3000) || lead(?hour) != 599) { ret 51; }
+    var unbegun: Schedule;
+    if (lead(?unbegun) != 0 || lead(nil) != 0) { ret 52; }
+    ret 0;
+}
+
+# renews once at `now` and plans the certificate that came of it
+#[testing]
+fun renew_again(schedule: *Schedule, window: renewal_info.Window, now: u64,
+    lifetime: u64) bool {
+    ret !problem.failed(start(schedule, now, no_observer())) &&
+        !problem.failed(succeeded(schedule, now, no_observer())) &&
+        !problem.failed(begin(schedule, schedule.policy, schedule.storage_key,
+        now - 3600, now - 3600 + lifetime)) &&
+        !problem.failed(plan(schedule, window, no_random(), now,
+        no_observer()));
+}
+
+test plan__authority_that_always_says_now {
+    val day:      u64    = 86400;
+    val issued:   u64    = 1700000000;
+    val policy:   Policy = policy_default();
+    var schedule: Schedule;
+    if (problem.failed(begin(?schedule, policy,
+        view.view("issue.example.com", 17), issued, issued + 90 * day))) {
+        ret 1;
+    }
+
+    # a window that has passed is followed at once
+    var now:    u64                 = issued + 10 * day;
+    var window: renewal_info.Window = renewal_info.empty_window();
+    window.present    = true;
+    window.start_unix = now - 3600;
+    window.end_unix   = now - 1800;
+    if (problem.failed(plan(?schedule, window, no_random(), now,
+        no_observer())) || schedule.state != DUE || !ready(?schedule, now)) {
+        ret 2;
+    }
+
+    # when each new certificate has such a window as well, the first waits for the
+    # shortest retry delay and every one after it twice as long, up to the longest
+    var delay: u64   = policy.min_retry_seconds;
+    var i:     usize = 0;
+    for (i < 12) {
+        window.start_unix = now - 1800;
+        window.end_unix   = now - 1700;
+        if (!renew_again(?schedule, window, now, 90 * day)) { ret 3; }
+        if (schedule.state != SCHEDULED ||
+            schedule.next_run_unix != now + delay || ready(?schedule, now) ||
+            ready(?schedule, now + delay - 1) ||
+            !ready(?schedule, now + delay)) { ret (10 + i)::i32; }
+
+        # planning again, or beginning again for the same certificate, does not
+        # get around the wait
+        if (problem.failed(begin(?schedule, policy, schedule.storage_key,
+            schedule.not_before_unix, schedule.not_after_unix)) ||
+            problem.failed(plan(?schedule, window, no_random(), now + 1,
+            no_observer())) || schedule.next_run_unix != now + delay) {
+            ret (30 + i)::i32;
+        }
+        now   = now + delay;
+        delay = delay * 2;
+        if (delay > policy.max_retry_seconds) {
+            delay = policy.max_retry_seconds;
+        }
+        i = i + 1;
+    }
+
+    # a certificate that is not due when it is issued ends the row, and an
+    # authority that says now later on is followed at once again
+    if (!renew_again(?schedule, renewal_info.empty_window(), now, 90 * day) ||
+        schedule.state != SCHEDULED ||
+        schedule.next_run_unix != now - 3600 + 60 * day) { ret 4; }
+    now               = now + day;
+    window.start_unix = now - 3600;
+    window.end_unix   = now - 1800;
+    if (problem.failed(plan(?schedule, window, no_random(), now,
+        no_observer())) || schedule.state != DUE ||
+        !renew_again(?schedule, window, now, 90 * day) ||
+        schedule.next_run_unix != now + policy.min_retry_seconds) { ret 5; }
+
+    # a certificate that is past its lead as it is issued waits the same way
+    if (!renew_again(?schedule, renewal_info.empty_window(),
+        now + policy.min_retry_seconds, 7000) || schedule.state != SCHEDULED ||
+        ready(?schedule, now + policy.min_retry_seconds)) { ret 6; }
     ret 0;
 }

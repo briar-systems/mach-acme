@@ -336,8 +336,12 @@ see identical behaviour.
 The authority's window wins when it is usable, because it is the only party
 that knows about a mass revocation, and it is still clamped to the
 certificate's own lifetime so a wild suggestion cannot schedule a renewal after
-expiry. Without usable advice, renewal is planned a policy lead before expiry
-and spread with jitter so a fleet does not renew in lockstep.
+expiry. Without usable advice, renewal is planned a lead before expiry and spread
+with jitter so a fleet does not renew in lockstep. The policy's lead is held to a
+part of the certificate's lifetime, a third or half of it for a short-lived one,
+so a new certificate is never due at once. `renewal.lead` returns the lead in
+force. An authority whose window says now for every new certificate is followed
+with a growing wait between them.
 
 Urgency comes from the certificate's lifetime rather than only the planned
 instant, so a certificate inside its renewal lead is due even if the clock
