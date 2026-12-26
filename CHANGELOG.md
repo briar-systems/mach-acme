@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-26
+
 ### Changed
 
 - **Breaking:** `file_store.open_store(store, a, account_path, certificate_path)` takes an allocator that must outlive the store, and `file_store.close_store(store)` frees what the store holds. A record takes memory of its own size and is freed when it is replaced, so a store no longer reserves room for the largest record and no longer refuses one for its size. The document format and `SCHEMA_VERSION` are the same, and documents of 0.24.0 read back (#156).
