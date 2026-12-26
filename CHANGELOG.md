@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-26
+
+### Changed
+
+- **Breaking:** http `^0.34.0` is required, so a project that also depends on http moves with it.
+
 ## [0.22.0] - 2026-12-25
 
 ### Changed
