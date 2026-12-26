@@ -527,8 +527,25 @@ The authority's window wins when it is usable, because it is the only party
 that knows about a mass revocation, and a time is drawn uniformly within it.
 The window is still clamped to the certificate's own `notBefore` and
 `notAfter`, so a wild suggestion cannot schedule a renewal after expiry or
-before the certificate exists. Without usable advice the target is a policy
-lead before expiry, spread by jitter, and never at or after expiry.
+before the certificate exists. Without usable advice the target is the lead in
+force before expiry, spread by jitter that takes at most half of that lead, and
+never at or after expiry.
+
+The lead in force is the policy's `renew_before_seconds`, held to a third of the
+certificate's lifetime, or to half of it for a certificate valid for under ten
+days, as the
+[Let's Encrypt integration guide](https://letsencrypt.org/docs/integration-guide/)
+recommends. It is also shorter than what the lifetime leaves after
+`max_clock_skew_seconds`. No policy therefore makes a certificate due at its
+`notBefore`, nor within the tolerated skew of it. `lead` returns the lead in
+force.
+
+A window that says now is followed at once, except for a certificate the schedule
+has only just obtained. That one waits for `min_retry_seconds` after it was
+issued, and each further one in a row that is due as it is issued waits twice as
+long, up to `max_retry_seconds`. `begin` keeps this memory when it is called on
+the schedule that just succeeded, so a host reuses one schedule for one
+certificate. It does not outlive the process.
 
 Scheduling state is derived entirely from the durable certificate record and
 the policy, so a restart replans to a schedule of the same shape rather than

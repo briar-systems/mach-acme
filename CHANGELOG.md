@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A renewal lead at or above the certificate's lifetime no longer makes every new certificate due as it is issued. The lead in force is at most a third of the lifetime, or half of it for a certificate valid for under ten days, which is what Let's Encrypt recommends, and it leaves room for the policy's tolerated clock skew. A lead that fits is used as it is (#159).
+- Jitter takes at most half of the lead in force, so the renewal of a short-lived certificate is not planned at its expiry (#159).
+- An authority whose renewal window says now for each new certificate, or whose certificates are past their lead as they are issued, is no longer asked again without a pause. The first such certificate waits for `min_retry_seconds` after it was issued and each one after it in a row twice as long, up to `max_retry_seconds`. A window that says now for an older certificate is followed at once (#159).
+
+### Added
+
+- `renewal.lead` tells the lead in force for a schedule (#159).
+
 ## [0.25.0] - 2026-12-26
 
 ### Changed
