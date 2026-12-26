@@ -6499,3 +6499,38 @@ test file_store__aliases_and_close {
     fs.remove_file(certificate_path);
     ret 0;
 }
+
+test file_store__transaction_without_a_record {
+    var account_bytes:     [512]u8;
+    var certificate_bytes: [512]u8;
+    if (!unique_path(?account_bytes[0], 512, "mach-acme-fs-unstaged-account")
+        || !unique_path(?certificate_bytes[0], 512, "mach-acme-fs-unstaged-cert")) { ret 99; }
+    var tracked: testing.Testing;
+    if (!fixed_ok(testing.init(?tracked))) { ret 98; }
+    fin { testing.dnit(?tracked); }
+    val a:   *A.Allocator = testing.allocator_of(?tracked);
+    val url: view.View    = view.view("https://example.com/acme/acct/7", 31);
+
+    # the process stops after its transaction began and before it staged
+    # anything, so there is nothing to commit or abort after the restart
+    var store:       file_store.Store;
+    var transaction: storage.Transaction;
+    if (problem.failed(file_store.open_store(?store, a, ?account_bytes[0],
+        ?certificate_bytes[0])) ||
+        !walk_begin((?store)::ptr, url, 0, ?transaction)) { ret 1; }
+    file_store.close_store(?store);
+
+    # the next one begins, on a token of its own
+    var reopened: file_store.Store;
+    var next:     storage.Transaction;
+    if (problem.failed(file_store.open_store(?reopened, a, ?account_bytes[0],
+        ?certificate_bytes[0]))) { ret 2; }
+    if (!walk_begin((?reopened)::ptr, url, 0, ?next) ||
+        next.token <= transaction.token) { ret 3; }
+    if (file_store.abort((?reopened)::ptr, next) != storage.SUCCESS) { ret 4; }
+    file_store.close_store(?reopened);
+    if (!testing.clean(?tracked)) { ret 5; }
+    fs.remove_file(?account_bytes[0]);
+    fs.remove_file(?certificate_bytes[0]);
+    ret 0;
+}

@@ -1275,6 +1275,13 @@ pub fun open_store(store: *Store, a: *A.Allocator, account_path: str,
 
     var loaded: problem.Error = load_kind(store, DOC_ACCOUNT);
     if (!problem.failed(loaded)) { loaded = load_kind(store, DOC_CERTIFICATE); }
+
+    # a transaction that staged nothing has nothing to recover, so it ended with
+    # the process that began it. its token stays spent.
+    if (!store.state.account_pending.present &&
+        !store.state.certificate_pending.present) {
+        store.state.has_transaction = false;
+    }
     store.ready_flag = !problem.failed(loaded);
     if (!store.ready_flag) { close_store(store); }
     ret loaded;

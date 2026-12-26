@@ -19,6 +19,10 @@
 - `client.https_valid` tells whether a URL of any length is one an ACME resource may have (#156).
 - `json.decode_text` decodes a string into the scratch a document's tree left free (#156).
 
+### Fixed
+
+- A file store whose process stopped after a transaction began and before it staged a record, or between the two documents of a commit, no longer refuses every transaction after it is opened again (#156).
+
 ## [0.24.0] - 2026-12-26
 
 ### Changed
