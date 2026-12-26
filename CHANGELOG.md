@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.25.1] - 2026-12-26
+
 ### Fixed
 
 - A renewal lead at or above the certificate's lifetime no longer makes every new certificate due as it is issued. The lead in force is at most a third of the lifetime, or half of it for a certificate valid for under ten days, which is what Let's Encrypt recommends, and it leaves room for the policy's tolerated clock skew. A lead that fits is used as it is (#159).
