@@ -47,10 +47,6 @@ pub val AUTH_DEACTIVATED: u8 = 4;
 pub val AUTH_EXPIRED:     u8 = 5;
 pub val AUTH_REVOKED:     u8 = 6;
 
-pub val MAX_IDENTIFIERS: usize = 100;
-pub val MAX_CHALLENGES:  usize = 8;
-pub val MAX_TIME_BYTES:  usize = 64;
-
 pub rec Request {
     identifiers: *identifier.Identifier;
     len:         usize;
@@ -110,6 +106,8 @@ pub rec AuthorizationStorage {
     challenge_capacity: usize;
 }
 
+# names and challenges start unlimited, so the storage a caller gives is what
+# bounds them until it sets a number of its own
 pub fun limits_default() Limits {
     ret Limits{
         max_response_bytes:       1048576,
@@ -119,8 +117,8 @@ pub fun limits_default() Limits {
         max_json_key_bytes:       128,
         max_json_key_comparisons: 65536,
         max_url_bytes:            4096,
-        max_identifiers:          MAX_IDENTIFIERS,
-        max_challenges:           MAX_CHALLENGES,
+        max_identifiers:          0xffffffffffffffff,
+        max_challenges:           0xffffffffffffffff,
         response_fields:          field.limits(128, 65536, 256, 8192),
     };
 }
@@ -132,11 +130,9 @@ fun limits_valid(configured: Limits) bool {
         configured.max_json_key_bytes != 0 &&
         configured.max_json_key_bytes <= 128 &&
         configured.max_json_key_comparisons != 0 &&
-        configured.max_url_bytes != 0 && configured.max_url_bytes <= 4096 &&
+        configured.max_url_bytes != 0 &&
         configured.max_identifiers != 0 &&
-        configured.max_identifiers <= MAX_IDENTIFIERS &&
         configured.max_challenges != 0 &&
-        configured.max_challenges <= MAX_CHALLENGES &&
         configured.response_fields.max_count != 0 &&
         configured.response_fields.max_bytes != 0 &&
         configured.response_fields.max_name_bytes != 0 &&
@@ -242,12 +238,13 @@ fun digest_same(value: view.View, expected: *u8) bool {
     ret true;
 }
 
-# rfc 3339 instants are the only timestamps rfc 8555 admits, and the wire form
-# is bounded ascii so a malformed value never reaches the authority
+# rfc 3339 instants are the only timestamps rfc 8555 admits. the shortest is
+# twenty bytes, and a fraction of a second may have any number of digits
 fun timestamp_valid(value: view.View) bool {
     if (value.len == 0) { ret true; }
-    if (!memory_range.valid(value.data, value.len) ||
-        value.len > MAX_TIME_BYTES || value.len < 20) { ret false; }
+    if (!memory_range.valid(value.data, value.len) || value.len < 20) {
+        ret false;
+    }
     var i: usize = 0;
     for (i < value.len) {
         val current: u8 = value.data[i];
@@ -432,6 +429,11 @@ fun copy_string(cursor: *Cursor, value: *JV.Value, maximum: usize,
     cursor.pos = cursor.pos + len;
     @output    = view.view(?cursor.data[start], len);
     ret true;
+}
+
+# a string whose only bound is the storage it goes into
+fun copy_text(cursor: *Cursor, value: *JV.Value, output: *view.View) bool {
+    ret copy_string(cursor, value, 0xffffffffffffffff, output);
 }
 
 fun value_equals(value: *JV.Value, expected: *u8) bool {
@@ -695,10 +697,11 @@ pub fun parse(response: client.Response, order_url: view.View,
     }
     val identifier_len:    usize = JV.value_count(identifiers);
     val authorization_len: usize = JV.value_count(authorizations);
+    # rfc 8555 section 7.1.3 leaves the authorizations to the authority, so
+    # their number does not follow from the names
     if (identifier_len == 0 || identifier_len > configured.max_identifiers ||
         identifier_len > storage.identifier_capacity ||
-        authorization_len > storage.authorization_capacity ||
-        authorization_len > configured.max_identifiers) {
+        authorization_len > storage.authorization_capacity) {
         ret problem.local_code(problem.LIMIT, problem.OUTPUT_TOO_SMALL,
             "order response storage is too small");
     }
@@ -737,7 +740,7 @@ pub fun parse(response: client.Response, order_url: view.View,
         configured.max_url_bytes))) {
         ret copy_failure(?cursor, "order certificate url is invalid");
     }
-    if (!copy_string(?cursor, expires, MAX_TIME_BYTES, ?result.expires) ||
+    if (!copy_text(?cursor, expires, ?result.expires) ||
         !timestamp_valid(result.expires)) {
         ret copy_failure(?cursor, "order expiry is invalid");
     }
@@ -749,7 +752,7 @@ pub fun parse(response: client.Response, order_url: view.View,
                 "order identifier is not an object");
         }
         var kind_text: view.View;
-        if (!copy_string(?cursor, json.find(item, "type"), 16, ?kind_text) ||
+        if (!copy_text(?cursor, json.find(item, "type"), ?kind_text) ||
             !copy_string(?cursor, json.find(item, "value"),
             identifier.MAX_VALUE_BYTES,
             ?storage.identifiers[i].value)) {
@@ -850,7 +853,7 @@ pub fun parse_authorization(response: client.Response,
     var cursor: Cursor = Cursor{data: storage.data, cap: storage.capacity,
         pos: 0, short: false};
     var kind_text: view.View;
-    if (!copy_string(?cursor, json.find(subject, "type"), 16, ?kind_text) ||
+    if (!copy_text(?cursor, json.find(subject, "type"), ?kind_text) ||
         !copy_string(?cursor, json.find(subject, "value"),
         identifier.MAX_VALUE_BYTES, ?result.identifier.value)) {
         ret copy_failure(?cursor, "authorization identifier is invalid");
@@ -866,7 +869,7 @@ pub fun parse_authorization(response: client.Response,
         ret parse_error(problem.MALFORMED_JSON,
             "authorization marks a non-dns identifier as a wildcard");
     }
-    if (!copy_string(?cursor, expires, MAX_TIME_BYTES, ?result.expires) ||
+    if (!copy_text(?cursor, expires, ?result.expires) ||
         !timestamp_valid(result.expires)) {
         ret copy_failure(?cursor, "authorization expiry is invalid");
     }
@@ -879,13 +882,12 @@ pub fun parse_authorization(response: client.Response,
         }
         var entry:     challenge.Challenge;
         var type_text: view.View;
-        if (!copy_string(?cursor, json.find(item, "type"), 32, ?type_text) ||
+        if (!copy_text(?cursor, json.find(item, "type"), ?type_text) ||
             !copy_string(?cursor, json.find(item, "url"),
             configured.max_url_bytes, ?entry.url) ||
-            !copy_string(?cursor, json.find(item, "token"),
-            challenge.MAX_TOKEN_BYTES, ?entry.token) ||
-            !copy_string(?cursor, json.find(item, "validated"),
-            MAX_TIME_BYTES, ?entry.validated)) {
+            !copy_text(?cursor, json.find(item, "token"), ?entry.token) ||
+            !copy_text(?cursor, json.find(item, "validated"),
+            ?entry.validated)) {
             ret copy_failure(?cursor, "authorization challenge is invalid");
         }
         entry.typ    = challenge.kind_from_name(type_text);
@@ -916,9 +918,7 @@ pub fun parse_authorization(response: client.Response,
 # selection is a pure policy decision over an already parsed authorization, so
 # it never consults a provider or the network
 pub fun select_challenge(value: Authorization, kind: u8) *challenge.Challenge {
-    if (value.challenge_len == 0 || value.challenge_len > MAX_CHALLENGES) {
-        ret nil;
-    }
+    if (value.challenge_len == 0) { ret nil; }
     var item_bytes: usize = 0;
     if (!memory_range.size(value.challenge_len, $size_of(challenge.Challenge),
         ?item_bytes) ||

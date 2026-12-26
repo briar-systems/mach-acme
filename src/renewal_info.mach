@@ -13,20 +13,13 @@ use crypto.contracts;
 use encoding.base64;
 use http.core.field;
 use http.core.status;
-use JD: json.decode;
-use JE: json.error;
 use JV: json.value;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
-use std.types.result.res;
 use std.types.size.usize;
 use std.types.string.str;
 use std.types.view;
-
-# base64url of a 20-byte key identifier and a 20-byte serial, plus the dot
-pub val MAX_CERTIFICATE_ID_BYTES: usize = 64;
-pub val MAX_TIME_BYTES:           usize = 64;
 
 pub rec Window {
     start_unix:          u64;
@@ -73,7 +66,8 @@ pub fun certificate_id(der: view.View, output: contracts.Buffer) Operation {
     if (problem.failed(parts)) {
         ret Operation{error: parts, written: 0, value: view.view(nil, 0)};
     }
-    if (output.capacity < MAX_CERTIFICATE_ID_BYTES) {
+    if (output.capacity < base64.encoded_len(key_id.len) +
+        base64.encoded_len(serial.len)) {
         ret failed(problem.LIMIT, problem.OUTPUT_TOO_SMALL,
             "renewal identifier output is too small");
     }
@@ -104,7 +98,6 @@ pub fun request_url(base: view.View, certificate_id_value: view.View,
         !memory_range.valid(certificate_id_value.data,
         certificate_id_value.len) ||
         certificate_id_value.len == 0 ||
-        certificate_id_value.len > MAX_CERTIFICATE_ID_BYTES ||
         memory_range.overlap(output.data, output.capacity, base.data,
         base.len) ||
         memory_range.overlap(output.data, output.capacity,
@@ -114,6 +107,10 @@ pub fun request_url(base: view.View, certificate_id_value: view.View,
     }
     var separator: usize = 1;
     if (base.data[base.len - 1] == '/') { separator = 0; }
+    if (certificate_id_value.len > max_url_bytes) {
+        ret failed(problem.LIMIT, problem.OUTPUT_TOO_SMALL,
+            "renewal information url output is too small");
+    }
     val total: usize = base.len + separator + certificate_id_value.len;
     if (total > max_url_bytes || output.capacity < total) {
         ret failed(problem.LIMIT, problem.OUTPUT_TOO_SMALL,
@@ -172,8 +169,9 @@ fun days_from_civil(year: i64, month: i64, day: i64) i64 {
 # rfc 3339 instants in zulu. a fractional second is accepted and truncated,
 # and a numeric offset is applied, so an authority's exact spelling is honoured
 fun parse_timestamp(value: view.View, output: *u64) bool {
-    if (!memory_range.valid(value.data, value.len) || value.len < 20 ||
-        value.len > MAX_TIME_BYTES) { ret false; }
+    if (!memory_range.valid(value.data, value.len) || value.len < 20) {
+        ret false;
+    }
     if (!all_digits(value.data, 0, 4) || value.data[4] != '-' ||
         !all_digits(value.data, 5, 2) || value.data[7] != '-' ||
         !all_digits(value.data, 8, 2) ||
@@ -220,24 +218,11 @@ fun parse_timestamp(value: view.View, output: *u64) bool {
     ret true;
 }
 
-fun decoded_len(value: *JV.Value, maximum: usize, output: *usize) bool {
-    if (value == nil || JV.value_kind(value) != JV.STRING || output == nil) { ret false; }
-    val result: res[usize, JE.JsonError] = JD.value_string_decode(value, nil, 0);
-    if (sel result.err) { ret false; }
-    val len: usize = result.ok;
-    if (len > maximum) { ret false; }
-    @output = len;
-    ret true;
-}
-
-fun decode_timestamp(value: *JV.Value, output: *u64) bool {
-    var len: usize = 0;
-    if (!decoded_len(value, MAX_TIME_BYTES, ?len)) { ret false; }
-    var decoded: [64]u8;
-    val result:  res[usize, JE.JsonError] = JD.value_string_decode(value,
-        ?decoded[0], 64);
-    if (sel result.err) { ret false; }
-    ret parse_timestamp(view.view(?decoded[0], len), output);
+fun decode_timestamp(document: *json.Document, value: *JV.Value,
+    output: *u64) bool {
+    var text: view.View;
+    ret json.decode_text(document, value, ?text) &&
+        parse_timestamp(text, output);
 }
 
 # the authority's advice is validated before it is retained. a window that is
@@ -266,7 +251,7 @@ pub fun parse(response: client.Response, configured: client.Limits,
     if (usable > configured.max_json_scratch) {
         usable = configured.max_json_scratch;
     }
-    val document: json.Document = json.parse(response.body, scratch, usable,
+    var document: json.Document = json.parse(response.body, scratch, usable,
         json.Limits{max_bytes: configured.max_response_bytes,
         max_depth:           configured.max_json_depth,
         max_values:          configured.max_json_values,
@@ -284,8 +269,14 @@ pub fun parse(response: client.Response, configured: client.Limits,
             "renewal information has no suggested window");
     }
     var result: Window = empty_window();
-    if (!decode_timestamp(json.find(suggested, "start"), ?result.start_unix) ||
-        !decode_timestamp(json.find(suggested, "end"), ?result.end_unix)) {
+    if (!decode_timestamp(?document, json.find(suggested, "start"),
+        ?result.start_unix) ||
+        !decode_timestamp(?document, json.find(suggested, "end"),
+        ?result.end_unix)) {
+        if (document.short) {
+            ret problem.local_code(problem.LIMIT, problem.OUTPUT_TOO_SMALL,
+                "renewal information scratch is too small");
+        }
         ret problem.local_code(problem.PROTOCOL, problem.MALFORMED_JSON,
             "renewal information window is not a pair of rfc 3339 instants");
     }

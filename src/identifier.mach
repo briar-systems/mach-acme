@@ -21,7 +21,9 @@ fun is_ok_ip_ipv6_parse(outcome: res[ip.IPv6, ip.ParseError]) bool {
 pub val DNS: u8 = 1;
 pub val IP:  u8 = 2;
 
-# a presentation dns name never exceeds 253 bytes, and a wildcard adds "*."
+# rfc 1035 section 2.3.4 holds a dns name to 253 bytes of text and a label to
+# 63, and a wildcard adds "*.". the longest text of an ip address is an ipv6 one
+# with its last four octets in dotted form
 pub val MAX_DNS_BYTES:   usize = 253;
 pub val MAX_LABEL_BYTES: usize = 63;
 pub val MAX_IP_BYTES:    usize = 45;

@@ -586,8 +586,7 @@ pub fun propagation_policy_default() PropagationPolicy {
 }
 
 pub fun propagation_policy_valid(value: PropagationPolicy) bool {
-    ret poll.policy_valid(value.poll) && value.required_checks != 0 &&
-        value.required_checks <= 64;
+    ret poll.policy_valid(value.poll) && value.required_checks != 0;
 }
 
 pub fun propagation_begin(state: *Propagation, policy: PropagationPolicy,

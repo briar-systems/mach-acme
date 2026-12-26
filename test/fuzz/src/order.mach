@@ -17,13 +17,16 @@ use std.types.view;
 use fuzz.protocol;
 use fuzz.verdict;
 
-val TEXT_BYTES: usize = 65536;
+# the storage given to the parser is what bounds an order
+val TEXT_BYTES:  usize = 65536;
+val IDENTIFIERS: usize = 100;
+val CHALLENGES:  usize = 8;
 
 var scratch:        [262144]u8;
 var text:           [TEXT_BYTES]u8;
-var identifiers:    [order.MAX_IDENTIFIERS]identifier.Identifier;
-var authorizations: [order.MAX_IDENTIFIERS]view.View;
-var challenges:     [order.MAX_CHALLENGES]challenge.Challenge;
+var identifiers:    [IDENTIFIERS]identifier.Identifier;
+var authorizations: [IDENTIFIERS]view.View;
+var challenges:     [CHALLENGES]challenge.Challenge;
 var parsed:         order.Order;
 var authorization:  order.Authorization;
 var items:          [1]field.Field;
@@ -60,9 +63,9 @@ fun parse_one(code: status.Status, headers: *field.Fields, order_url: view.View,
     val result: problem.Error = order.parse(
         protocol.response(code, headers, data, len), order_url, policy(), limits(),
         ?scratch[0], 262144, order.Storage{data: ?text[0], capacity: TEXT_BYTES,
-        identifiers:            ?identifiers[0], identifier_capacity: order.MAX_IDENTIFIERS,
+        identifiers:            ?identifiers[0], identifier_capacity: IDENTIFIERS,
         authorizations:         ?authorizations[0],
-        authorization_capacity: order.MAX_IDENTIFIERS}, ?parsed);
+        authorization_capacity: IDENTIFIERS}, ?parsed);
     if (problem.failed(result)) {
         @outcome = verdict.mix(@outcome, (result.kind::u64 << 8) | result.code::u64);
         # a refused response leaves the caller's record as it was
@@ -78,9 +81,9 @@ fun parse_one(code: status.Status, headers: *field.Fields, order_url: view.View,
         (order_url.len == 0 && !url_in_text(parsed.url)) ||
         (order_url.len != 0 && (parsed.url.data != order_url.data ||
         parsed.url.len != order_url.len)) ||
-        parsed.identifier_len == 0 || parsed.identifier_len > order.MAX_IDENTIFIERS ||
+        parsed.identifier_len == 0 || parsed.identifier_len > IDENTIFIERS ||
         parsed.identifiers != ?identifiers[0] ||
-        parsed.authorization_len > order.MAX_IDENTIFIERS ||
+        parsed.authorization_len > IDENTIFIERS ||
         (parsed.authorization_len != 0 && parsed.authorization_urls != ?authorizations[0]) ||
         !problem_in_text(parsed.failure)) { ret false; }
     var i: usize = 0;
@@ -126,7 +129,7 @@ pub fun answer_authorization(data: *u8, len: usize) verdict.Verdict {
         protocol.response(status.OK, ?none, data, len), url, policy(), limits(),
         ?scratch[0], 262144, order.AuthorizationStorage{data: ?text[0],
         capacity:           TEXT_BYTES, challenges: ?challenges[0],
-        challenge_capacity: order.MAX_CHALLENGES}, ?authorization);
+        challenge_capacity: CHALLENGES}, ?authorization);
     if (problem.failed(result)) {
         if (!verdict.untouched((?authorization)::*u8, $size_of(order.Authorization), 0xa5)) {
             ret verdict.violated("authorization: a refused authorization wrote its output");
@@ -144,7 +147,7 @@ pub fun answer_authorization(data: *u8, len: usize) verdict.Verdict {
         !identifier.valid(authorization.identifier, policy()) ||
         (authorization.wildcard && authorization.identifier.kind != identifier.DNS) ||
         !in_text(authorization.expires) || authorization.challenge_len == 0 ||
-        authorization.challenge_len > order.MAX_CHALLENGES ||
+        authorization.challenge_len > CHALLENGES ||
         authorization.challenges != ?challenges[0]) {
         ret verdict.violated("authorization: an accepted authorization is outside its storage or policy");
     }

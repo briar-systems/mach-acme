@@ -754,6 +754,9 @@ pub fun limits_default() Limits {
     };
 }
 
+# a nonce waits inside the request record for its one retry, so the record's own
+# 512 bytes bound it. member names are compared in 128 bytes of stack, which is
+# far over the longest one an acme object has.
 fun limits_valid(configured: Limits) bool {
     ret configured.max_request_bytes != 0 && configured.max_response_bytes != 0 &&
         configured.max_request_bytes <= 0xbfffffffffffffff &&
@@ -761,7 +764,7 @@ fun limits_valid(configured: Limits) bool {
         configured.max_problem_bytes != 0 &&
         configured.max_problem_bytes <= configured.max_response_bytes &&
         configured.max_nonce_bytes != 0 && configured.max_nonce_bytes <= 512 &&
-        configured.max_url_bytes != 0 && configured.max_url_bytes <= 4096 &&
+        configured.max_url_bytes != 0 &&
         configured.max_json_scratch != 0 && configured.max_json_depth != 0 &&
         configured.max_json_values != 0 && configured.max_json_key_bytes != 0 &&
         configured.max_json_key_bytes <= 128 &&
@@ -942,10 +945,12 @@ fun authority_valid(data: *u8, start: usize, finish: usize) bool {
     if (data[start] == '[') {
         var close: usize = start + 1;
         for (close < finish && data[close] != ']') { close = close + 1; }
-        if (close == start + 1 || close == finish || close - start - 1 > 4096) {
+        # the longest text of an ipv6 address is 45 bytes, with its last four
+        # octets in dotted form
+        if (close == start + 1 || close == finish || close - start - 1 > 45) {
             ret false;
         }
-        var literal: [4097]u8;
+        var literal: [46]u8;
         var i:       usize = start + 1;
         for (i < close) {
             literal[i - start - 1] = data[i];
@@ -1003,16 +1008,19 @@ fun https_bytes(data: *u8, len: usize) bool {
     ret query_at == len || component(data, query_at + 1, len, true, true);
 }
 
-pub fun url_valid(value: view.View, maximum: usize) bool {
-    ret value.len <= maximum && https_bytes(value.data, value.len);
+# whether a url is an https url an acme resource may have, at any length
+pub fun https_valid(value: view.View) bool {
+    ret https_bytes(value.data, value.len);
 }
 
-fun https_value(value: *JV.Value, maximum: usize) bool {
-    var len: usize = 0;
-    if (!decoded_len(value, maximum, ?len) || len < 9) { ret false; }
-    var decoded: [4096]u8;
-    val result:  res[usize, JE.JsonError] = JD.value_string_decode(value, ?decoded[0], 4096);
-    ret (sel result.ok) && https_bytes(?decoded[0], len);
+pub fun url_valid(value: view.View, maximum: usize) bool {
+    ret value.len <= maximum && https_valid(value);
+}
+
+fun https_value(document: *json.Document, value: *JV.Value,
+    maximum: usize) bool {
+    var text: view.View;
+    ret json.decode_text(document, value, ?text) && url_valid(text, maximum);
 }
 
 # rfc 8555 section 9.7.6 states terms and website as plain uris. they are
@@ -1020,7 +1028,7 @@ fun https_value(value: *JV.Value, maximum: usize) bool {
 # bounded printable ascii with a scheme rather than forced https. a
 # conforming authority may serve terms from a data: or http: uri.
 fun metadata_uri_bytes(data: *u8, len: usize) bool {
-    if (data == nil || len < 3 || len > 4096) { ret false; }
+    if (data == nil || len < 3) { ret false; }
     if (!scheme_byte(data[0], data[0]) ||
         !((data[0] >= 'A' && data[0] <= 'Z') ||
         (data[0] >= 'a' && data[0] <= 'z'))) { ret false; }
@@ -1050,12 +1058,11 @@ fun metadata_uri_bytes(data: *u8, len: usize) bool {
     ret true;
 }
 
-fun metadata_uri_value(value: *JV.Value, maximum: usize) bool {
-    var len: usize = 0;
-    if (!decoded_len(value, maximum, ?len)) { ret false; }
-    var decoded: [4096]u8;
-    val result:  res[usize, JE.JsonError] = JD.value_string_decode(value, ?decoded[0], 4096);
-    ret (sel result.ok) && metadata_uri_bytes(?decoded[0], len);
+fun metadata_uri_value(document: *json.Document, value: *JV.Value,
+    maximum: usize) bool {
+    var text: view.View;
+    ret json.decode_text(document, value, ?text) && text.len <= maximum &&
+        metadata_uri_bytes(text.data, text.len);
 }
 
 fun add_size(total: *usize, value: *JV.Value, maximum: usize) bool {
@@ -1087,6 +1094,16 @@ fun copy_string(cursor: *Cursor, value: *JV.Value, output: *view.View) bool {
 
 fun directory_error(detail: str) problem.Error {
     ret problem.local_code(problem.PROTOCOL, problem.INVALID_DIRECTORY, detail);
+}
+
+# why a url of the directory was refused: it is not one, or the scratch left by
+# the tree could not hold it to tell
+fun directory_url_error(document: *json.Document, detail: str) problem.Error {
+    if (document.short) {
+        ret problem.local_code(problem.LIMIT, problem.OUTPUT_TOO_SMALL,
+            "directory scratch is too small");
+    }
+    ret directory_error(detail);
 }
 
 pub fun parse_directory(response: Response, configured: Limits, scratch: *u8,
@@ -1133,7 +1150,7 @@ pub fun parse_directory(response: Response, configured: Limits, scratch: *u8,
         response_overlaps(response, output::*u8, $size_of(Directory))) {
         ret directory_error("directory buffers overlap or have invalid ranges");
     }
-    val document: json.Document = json.parse(response.body, scratch,
+    var document: json.Document = json.parse(response.body, scratch,
         usable_scratch, json_limits(configured, configured.max_response_bytes));
     if (!document.valid) { ret document.error; }
     var root: JV.Value = document.root;
@@ -1145,14 +1162,15 @@ pub fun parse_directory(response: Response, configured: Limits, scratch: *u8,
     val revoke_cert:  *JV.Value = json.find(?root, "revokeCert");
     val key_change:   *JV.Value = json.find(?root, "keyChange");
     val renewal_info: *JV.Value = json.find(?root, "renewalInfo");
-    if (!https_value(new_nonce, configured.max_url_bytes) ||
-        !https_value(new_account, configured.max_url_bytes) ||
-        !https_value(new_order, configured.max_url_bytes) ||
-        (new_authz != nil && !https_value(new_authz, configured.max_url_bytes)) ||
-        (revoke_cert != nil && !https_value(revoke_cert, configured.max_url_bytes)) ||
-        (key_change != nil && !https_value(key_change, configured.max_url_bytes)) ||
-        (renewal_info != nil && !https_value(renewal_info, configured.max_url_bytes))) {
-        ret directory_error("directory endpoint is missing or invalid");
+    if (!https_value(?document, new_nonce, configured.max_url_bytes) ||
+        !https_value(?document, new_account, configured.max_url_bytes) ||
+        !https_value(?document, new_order, configured.max_url_bytes) ||
+        (new_authz != nil && !https_value(?document, new_authz, configured.max_url_bytes)) ||
+        (revoke_cert != nil && !https_value(?document, revoke_cert, configured.max_url_bytes)) ||
+        (key_change != nil && !https_value(?document, key_change, configured.max_url_bytes)) ||
+        (renewal_info != nil && !https_value(?document, renewal_info, configured.max_url_bytes))) {
+        ret directory_url_error(?document,
+            "directory endpoint is missing or invalid");
     }
     val meta: *JV.Value = json.find(?root, "meta");
     if (meta != nil && JV.value_kind(meta) != JV.OBJECT) {
@@ -1168,12 +1186,13 @@ pub fun parse_directory(response: Response, configured: Limits, scratch: *u8,
         caa     = json.find(meta, "caaIdentities");
         val external: *JV.Value = json.find(meta, "externalAccountRequired");
         if ((terms != nil &&
-            !metadata_uri_value(terms, configured.max_url_bytes)) ||
+            !metadata_uri_value(?document, terms, configured.max_url_bytes)) ||
             (website != nil &&
-            !metadata_uri_value(website, configured.max_url_bytes)) ||
+            !metadata_uri_value(?document, website, configured.max_url_bytes)) ||
             (external != nil && JV.value_kind(external) != JV.BOOL) ||
             (caa != nil && JV.value_kind(caa) != JV.ARRAY)) {
-            ret directory_error("directory meta field has the wrong type");
+            ret directory_url_error(?document,
+                "directory meta field has the wrong type");
         }
         if (external != nil) { external_required = JV.value_bool(external); }
     }

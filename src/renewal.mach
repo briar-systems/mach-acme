@@ -50,13 +50,9 @@ pub fun policy_default() Policy {
 
 pub fun policy_valid(value: Policy) bool {
     ret value.renew_before_seconds != 0 &&
-        value.renew_before_seconds <= 31536000 &&
         value.min_retry_seconds != 0 &&
         value.max_retry_seconds >= value.min_retry_seconds &&
-        value.max_retry_seconds <= 2592000 &&
-        value.jitter_seconds <= 2592000 && value.max_attempts != 0 &&
-        value.max_attempts <= 1024 &&
-        value.max_clock_skew_seconds <= 86400;
+        value.max_attempts != 0;
 }
 
 # randomness is injected so a fleet spreads its renewals while a test stays
@@ -581,5 +577,24 @@ test schedule__advice_lifetime_skew_budgets {
         !problem.failed(begin(?restarted, policy, key, expires, issued))) {
         ret 39;
     }
+
+    # a policy may be as long as the caller likes, and a lead past the whole
+    # lifetime makes the certificate due
+    var long: Policy = policy;
+    long.renew_before_seconds   = 0xffffffffffffffff;
+    long.max_retry_seconds      = 0xffffffffffffffff;
+    long.jitter_seconds         = 0xffffffffffffffff;
+    long.max_attempts           = 0xffffffffffffffff;
+    long.max_clock_skew_seconds = 0xffffffffffffffff;
+    var late: FixedRandom = FixedRandom{value: 0xfffffffffffffffe};
+    if (problem.failed(begin(?restarted, long, key, issued, expires)) ||
+        problem.failed(plan(?restarted, renewal_info.empty_window(),
+        Random{ctx: (?late)::ptr, next: fixed_random}, issued,
+        no_observer())) || restarted.state != DUE ||
+        problem.failed(start(?restarted, issued, no_observer())) ||
+        problem.failed(failed(?restarted, problem.none(),
+        Random{ctx: (?late)::ptr, next: fixed_random}, issued,
+        no_observer())) || restarted.state != RETRYING ||
+        restarted.next_run_unix != 0xffffffffffffffff) { ret 40; }
     ret 0;
 }

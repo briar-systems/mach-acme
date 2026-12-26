@@ -52,8 +52,7 @@ pub fun policy_default() Policy {
 
 pub fun policy_valid(value: Policy) bool {
     ret value.min_delay_ns != 0 && value.max_delay_ns >= value.min_delay_ns &&
-        value.max_delay_ns <= 3600000000000 && value.max_attempts != 0 &&
-        value.max_attempts <= 4096;
+        value.max_attempts != 0;
 }
 
 # deadline is a monotonic instant. a wall-clock time does not type-check here
@@ -220,5 +219,13 @@ test next__bounded_advised_deadline_aware {
     var bad: Policy = policy;
     bad.min_delay_ns = 0;
     if (!problem.failed(begin(?state, bad, at(1000)))) { ret 16; }
+    # a policy may wait as long and as often as the caller likes
+    bad = Policy{min_delay_ns: 7200000000000,
+        max_delay_ns: 0xffffffffffffffff, max_attempts: 0xffffffffffffffff};
+    if (problem.failed(begin(?state, bad, at(20000000000000))) ||
+        next(?state, false, false, 0, at(0)).delay_ns != 7200000000000 ||
+        next(?state, false, false, 0, at(0)).delay_ns != 14400000000000) {
+        ret 19;
+    }
     ret 0;
 }
