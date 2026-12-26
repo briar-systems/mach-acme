@@ -1,7 +1,7 @@
 [project]
 id = "acme"
 mach = "^8"
-version = "0.22.0"
+version = "0.23.0"
 src = "src"
 work = "out/{target.name}/{profile.name}"
 
@@ -68,13 +68,13 @@ need = []
 
 [dep.std]
 git = "https://github.com/briar-systems/mach-std"
-version = "^11.11.0"
-pin = "f1a4432b66bdd812737f5223047fd68b4995ae7f"
+version = "^11.12.1"
+pin = "9460d648b587c625236db97a41ff74ce01958100"
 
 [dep.crypto]
 git = "https://github.com/briar-systems/mach-crypto"
-version = "^0.31.2"
-pin = "41af92f7c667675b6a9b33ef8a89f98260bcf232"
+version = "^0.31.5"
+pin = "dbc4dd6e93140ded63bbf9d5aae3c1b9d44a8771"
 
 [dep.json]
 git = "https://github.com/briar-systems/mach-json"
@@ -83,8 +83,8 @@ pin = "06c6205c680a0edf0b1515aef97b3260d2f4ac62"
 
 [dep.http]
 git = "https://github.com/briar-systems/mach-http"
-version = "^0.33.0"
-pin = "6ac49fd45cacb4aa3dc9d767beb7c4d9d389ee14"
+version = "^0.34.0"
+pin = "ac5c241e8d370b2fed0467c6bf6828a8a930aa5f"
 
 [dep.encoding]
 git = "https://github.com/briar-systems/mach-encoding"
