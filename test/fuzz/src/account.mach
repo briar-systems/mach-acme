@@ -15,11 +15,13 @@ use std.types.view;
 use fuzz.protocol;
 use fuzz.verdict;
 
-val TEXT_BYTES: usize = 65536;
+val TEXT_BYTES:    usize = 65536;
+val CONTACTS:      usize = 64;
+val CONTACT_BYTES: usize = 4096;
 
 var scratch:  [262144]u8;
 var text:     [TEXT_BYTES]u8;
-var contacts: [account.MAX_CONTACTS]view.View;
+var contacts: [CONTACTS]view.View;
 var result:   account.Account;
 var items:    [1]field.Field;
 
@@ -27,8 +29,8 @@ fun limits() account.Limits {
     ret account.Limits{max_response_bytes: 65536, max_json_scratch: 262144,
         max_json_depth:           16, max_json_values: 4096, max_json_key_bytes: 128,
         max_json_key_comparisons: 65536, max_url_bytes: 4096,
-        max_contacts:             account.MAX_CONTACTS,
-        max_contact_bytes:        account.MAX_CONTACT_BYTES,
+        max_contacts:             CONTACTS,
+        max_contact_bytes:        CONTACT_BYTES,
         response_fields:          field.limits(128, 65536, 256, 8192)};
 }
 
@@ -48,7 +50,7 @@ fun parse_one(action: account.Action, code: status.Status, headers: *field.Field
     val parsed: problem.Error = account.parse(action,
         protocol.response(code, headers, data, len), account_url, limits(),
         ?scratch[0], 262144, account.Storage{data: ?text[0], capacity: TEXT_BYTES,
-        contacts: ?contacts[0], contact_capacity: account.MAX_CONTACTS}, ?result);
+        contacts: ?contacts[0], contact_capacity: CONTACTS}, ?result);
     if (problem.failed(parsed)) {
         @outcome = verdict.mix(@outcome, (parsed.kind::u64 << 8) | parsed.code::u64);
         # a refused response leaves the caller's record as it was
@@ -66,7 +68,7 @@ fun parse_one(action: account.Action, code: status.Status, headers: *field.Field
         !verdict.view_inside(result.url, ?text[0], TEXT_BYTES)) ||
         (action != account.CREATE && (result.url.data != account_url.data ||
         result.url.len != account_url.len)) ||
-        result.contact_len > account.MAX_CONTACTS ||
+        result.contact_len > CONTACTS ||
         (result.contact_len != 0 && result.contacts != ?contacts[0])) {
         ret false;
     }

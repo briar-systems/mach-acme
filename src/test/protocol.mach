@@ -25,6 +25,8 @@ use http.core.status;
 use JV: json.value;
 use A:  std.allocator;
 use std.allocator.fixed;
+use std.allocator.page;
+use std.allocator.testing;
 use std.chrono.time;
 use fs: std.filesystem;
 use IO: std.io.error;
@@ -36,6 +38,7 @@ use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
 use std.types.error.err;
+use std.types.option.opt;
 use std.types.result.res;
 use std.types.size.usize;
 use std.types.string.str;
@@ -50,6 +53,11 @@ fun at(ns: i64) time.Instant {
 
 #[testing]
 fun fixed_ok(outcome: err[A.Error]) bool {
+    ret sel outcome.ok;
+}
+
+#[testing]
+fun io_ok(outcome: err[IO.Error]) bool {
     ret sel outcome.ok;
 }
 
@@ -2846,7 +2854,7 @@ test external_account__mac_algorithms {
         contracts.Buffer{data: ?output[0], capacity: 1024}).error.code !=
         problem.INVALID_INPUT) { ret 5; }
     invalid             = binding;
-    invalid.mac_key.len = external_account.MAX_MAC_KEY_BYTES + 1;
+    invalid.mac_key.len = 0;
     if (external_account.encode(invalid, key,
         view.view("https://example.com/acme/new-account", 36),
         contracts.Buffer{data: ?work[0], capacity: 4096},
@@ -4695,23 +4703,27 @@ test file_store__document_format {
     val path:     *u8 = ?path_bytes[0];
     val locked:   *u8 = ?locked_bytes[0];
     val backup:   *u8 = ?backup_bytes[0];
-    var scratch:  [16384]u8;
-    var buffer:   [8192]u8;
     val payload:  *u8 = "durable acme state";
     var document: file_store.Document;
+    var tracked:  testing.Testing;
+    if (!fixed_ok(testing.init(?tracked))) { ret 98; }
+    fin { testing.dnit(?tracked); }
+    val a: *A.Allocator = testing.allocator_of(?tracked);
 
     # a document that was never written is not a corrupt one
-    if (!problem.failed(file_store.read_document(path,
-        file_store.DOC_ORDER, ?buffer[0], 8192, ?document))) { ret 1; }
+    if (!problem.failed(file_store.read_document(a, path,
+        file_store.DOC_ORDER, ?document))) { ret 1; }
 
-    if (problem.failed(file_store.write_document(path, file_store.DOC_ORDER,
-        view.view(payload, 18), ?scratch[0], 16384))) { ret 2; }
-    if (problem.failed(file_store.read_document(path, file_store.DOC_ORDER,
-        ?buffer[0], 8192, ?document))) { ret 3; }
+    if (problem.failed(file_store.write_document(a, path, file_store.DOC_ORDER,
+        view.view(payload, 18)))) { ret 2; }
+    if (problem.failed(file_store.read_document(a, path, file_store.DOC_ORDER, ?document))) { ret 3; }
     if (document.payload.len != 18 ||
         !equal(document.payload.data, payload, 18) ||
         document.version != file_store.SCHEMA_VERSION ||
         file_store.needs_migration(document)) { ret 4; }
+    file_store.document_free(a, ?document);
+    if (document.payload.len != 0 || !testing.clean(?tracked)) { ret 19; }
+    file_store.document_free(a, ?document);
 
     # durable acme state includes account keys, so the file is owner-only
     val meta: res[fs.Metadata, IO.Error] = fs.metadata(path);
@@ -4720,8 +4732,8 @@ test file_store__document_format {
     if ((found.mode & 511) != 384) { ret 6; }
 
     # a document is refused when it names a different record kind
-    if (!problem.failed(file_store.read_document(path,
-        file_store.DOC_RENEWAL, ?buffer[0], 8192, ?document))) { ret 7; }
+    if (!problem.failed(file_store.read_document(a, path,
+        file_store.DOC_RENEWAL, ?document))) { ret 7; }
 
     # corruption anywhere in the payload is detected by the digest
     var raw:     [8192]u8;
@@ -4729,66 +4741,62 @@ test file_store__document_format {
     if (!read_raw(path, ?raw[0], 8192, ?raw_len) ||
         raw_len != file_store.HEADER_BYTES + 18) { ret 8; }
     raw[file_store.HEADER_BYTES + 3] = raw[file_store.HEADER_BYTES + 3] ^ 1;
-    if (!fs_ok(fs.write_bytes(path, ?raw[0], raw_len, 384))) { ret 9; }
-    if (file_store.read_document(path, file_store.DOC_ORDER, ?buffer[0], 8192,
-        ?document).code != problem.STORAGE_FAILED) { ret 10; }
+    if (!fs_ok(fs.write_bytes(path, ?raw[0], raw_len, 384)))                                               { ret 9; }
+    if (file_store.read_document(a, path, file_store.DOC_ORDER, ?document).code != problem.STORAGE_FAILED) { ret 10; }
 
     # a truncated document, a wrong magic, and a future schema version are all
     # refused rather than partly believed
     raw[file_store.HEADER_BYTES + 3] = raw[file_store.HEADER_BYTES + 3] ^ 1;
     if (!fs_ok(fs.write_bytes(path, ?raw[0], raw_len - 4, 384)) ||
-        !problem.failed(file_store.read_document(path, file_store.DOC_ORDER,
-        ?buffer[0], 8192, ?document))) { ret 11; }
+        !problem.failed(file_store.read_document(a, path, file_store.DOC_ORDER, ?document))) { ret 11; }
     if (!fs_ok(fs.write_bytes(path, ?raw[0], 20, 384)) ||
-        !problem.failed(file_store.read_document(path, file_store.DOC_ORDER,
-        ?buffer[0], 8192, ?document))) { ret 12; }
+        !problem.failed(file_store.read_document(a, path, file_store.DOC_ORDER, ?document))) { ret 12; }
     var broken: [8192]u8;
     copy(?broken[0], ?raw[0], raw_len);
     broken[0] = 'X';
     if (!fs_ok(fs.write_bytes(path, ?broken[0], raw_len, 384)) ||
-        !problem.failed(file_store.read_document(path, file_store.DOC_ORDER,
-        ?buffer[0], 8192, ?document))) { ret 13; }
+        !problem.failed(file_store.read_document(a, path, file_store.DOC_ORDER, ?document))) { ret 13; }
     copy(?broken[0], ?raw[0], raw_len);
     broken[11] = 99;
     if (!fs_ok(fs.write_bytes(path, ?broken[0], raw_len, 384)) ||
-        !problem.failed(file_store.read_document(path, file_store.DOC_ORDER,
-        ?buffer[0], 8192, ?document))) { ret 14; }
+        !problem.failed(file_store.read_document(a, path, file_store.DOC_ORDER, ?document))) { ret 14; }
 
-    # a replacement that fails inside the atomic write leaves the last
-    # committed document exactly as it was. the scratch here is large enough
-    # to encode the document but too small for the replacement's own
-    # temporary-path storage, so the write fails before the destination is
-    # touched, which is the path a full disk would also take.
+    # a replacement whose memory runs out, for the document or for the name of
+    # its temporary, leaves the last committed document exactly as it was
     if (!fs_ok(fs.write_bytes(path, ?raw[0], raw_len, 384))) { ret 15; }
-    if (problem.failed(file_store.write_document(locked,
-        file_store.DOC_ORDER, view.view(payload, 18), ?scratch[0],
-        16384))) { ret 16; }
-    val replaced: *u8           = "replacement that must not land";
-    val starved:  usize         = file_store.HEADER_BYTES + 30 + 64;
-    val outcome:  problem.Error = file_store.write_document(locked,
-        file_store.DOC_ORDER, view.view(replaced, 30), ?scratch[0], starved);
-    if (!problem.failed(outcome)) { ret 17; }
-    if (problem.failed(file_store.read_document(locked,
-        file_store.DOC_ORDER, ?buffer[0], 8192, ?document)) ||
+    if (problem.failed(file_store.write_document(a, locked,
+        file_store.DOC_ORDER, view.view(payload, 18)))) { ret 16; }
+    val replaced: *u8   = "replacement that must not land";
+    val before:   usize = testing.attempt_count(?tracked);
+    testing.fail_at_ordinal(?tracked, before + 1);
+    if (!problem.failed(file_store.write_document(a, locked,
+        file_store.DOC_ORDER, view.view(replaced, 30)))) { ret 17; }
+    testing.fail_at_ordinal(?tracked, before + 3);
+    if (!problem.failed(file_store.write_document(a, locked,
+        file_store.DOC_ORDER, view.view(replaced, 30)))) { ret 20; }
+    testing.clear_failure(?tracked);
+    if (problem.failed(file_store.read_document(a, locked,
+        file_store.DOC_ORDER, ?document)) ||
         document.payload.len != 18 ||
         !equal(document.payload.data, payload, 18)) { ret 18; }
+    file_store.document_free(a, ?document);
 
     # backup and restore round trip through a fully validated document
-    if (problem.failed(file_store.copy_document(locked, backup,
-        file_store.DOC_ORDER, ?buffer[0], 8192, ?scratch[0], 16384))) {
+    if (problem.failed(file_store.copy_document(a, locked, backup,
+        file_store.DOC_ORDER))) {
         ret 22;
     }
-    if (problem.failed(file_store.write_document(locked,
-        file_store.DOC_ORDER, view.view(replaced, 30), ?scratch[0],
-        16384))) { ret 23; }
-    if (problem.failed(file_store.copy_document(backup, locked,
-        file_store.DOC_ORDER, ?buffer[0], 8192, ?scratch[0], 16384))) {
+    if (problem.failed(file_store.write_document(a, locked,
+        file_store.DOC_ORDER, view.view(replaced, 30)))) { ret 23; }
+    if (problem.failed(file_store.copy_document(a, backup, locked,
+        file_store.DOC_ORDER))) {
         ret 24;
     }
-    if (problem.failed(file_store.read_document(locked,
-        file_store.DOC_ORDER, ?buffer[0], 8192, ?document)) ||
+    if (problem.failed(file_store.read_document(a, locked,
+        file_store.DOC_ORDER, ?document)) ||
         document.payload.len != 18 ||
         !equal(document.payload.data, payload, 18)) { ret 25; }
+    file_store.document_free(a, ?document);
     # a corrupt source is never copied over a good destination
     copy(?broken[0], ?raw[0], raw_len);
     broken[file_store.HEADER_BYTES + 1] =
@@ -4796,13 +4804,15 @@ test file_store__document_format {
     if (!fs_ok(fs.write_bytes(backup, ?broken[0], raw_len, 384))) {
         ret 26;
     }
-    if (!problem.failed(file_store.copy_document(backup, locked,
-        file_store.DOC_ORDER, ?buffer[0], 8192, ?scratch[0], 16384))) {
+    if (!problem.failed(file_store.copy_document(a, backup, locked,
+        file_store.DOC_ORDER))) {
         ret 27;
     }
-    if (problem.failed(file_store.read_document(locked,
-        file_store.DOC_ORDER, ?buffer[0], 8192, ?document)) ||
-        document.payload.len != 18) { ret 25; }
+    if (problem.failed(file_store.read_document(a, locked,
+        file_store.DOC_ORDER, ?document)) ||
+        document.payload.len != 18) { ret 28; }
+    file_store.document_free(a, ?document);
+    if (!testing.clean(?tracked)) { ret 29; }
 
     fs.remove_file(path);
     fs.remove_file(backup);
@@ -4837,10 +4847,14 @@ test file_store__restart_and_interrupted_write {
     var private_key:      jose.PrivateKey;
     if (!es_keys(?public_key, ?private_key, ?private_bytes[0],
         ?public_bytes[0])) { ret 1; }
+    var tracked: testing.Testing;
+    if (!fixed_ok(testing.init(?tracked))) { ret 98; }
+    fin { testing.dnit(?tracked); }
+    val a: *A.Allocator = testing.allocator_of(?tracked);
 
     var store:   file_store.Store;
     var manager: storage.Manager;
-    if (problem.failed(file_store.open_store(?store, account_path,
+    if (problem.failed(file_store.open_store(?store, a, account_path,
         certificate_path))) { ret 2; }
     if (problem.failed(storage.init_manager(?manager,
         file_store.descriptor(?store)))) { ret 3; }
@@ -4855,7 +4869,7 @@ test file_store__restart_and_interrupted_write {
     # a fresh store reads back exactly what was committed
     var reopened:         file_store.Store;
     var reopened_manager: storage.Manager;
-    if (problem.failed(file_store.open_store(?reopened, account_path,
+    if (problem.failed(file_store.open_store(?reopened, a, account_path,
         certificate_path))) { ret 6; }
     if (problem.failed(storage.init_manager(?reopened_manager,
         file_store.descriptor(?reopened)))) { ret 7; }
@@ -4889,7 +4903,7 @@ test file_store__restart_and_interrupted_write {
 
     var crashed:         file_store.Store;
     var crashed_manager: storage.Manager;
-    if (problem.failed(file_store.open_store(?crashed, account_path,
+    if (problem.failed(file_store.open_store(?crashed, a, account_path,
         certificate_path))) { ret 12; }
     if (problem.failed(storage.init_manager(?crashed_manager,
         file_store.descriptor(?crashed)))) { ret 13; }
@@ -4913,7 +4927,7 @@ test file_store__restart_and_interrupted_write {
     var settled:         file_store.Store;
     var settled_manager: storage.Manager;
     var final_snapshot:  storage.Snapshot;
-    if (problem.failed(file_store.open_store(?settled, account_path,
+    if (problem.failed(file_store.open_store(?settled, a, account_path,
         certificate_path)) ||
         problem.failed(storage.init_manager(?settled_manager,
         file_store.descriptor(?settled))) ||
@@ -4954,7 +4968,7 @@ test file_store__restart_and_interrupted_write {
     var final_store:          file_store.Store;
     var final_manager:        storage.Manager;
     var certificate_snapshot: storage.CertificateSnapshot;
-    if (problem.failed(file_store.open_store(?final_store, account_path,
+    if (problem.failed(file_store.open_store(?final_store, a, account_path,
         certificate_path)) ||
         problem.failed(storage.init_manager(?final_manager,
         file_store.descriptor(?final_store))) ||
@@ -4986,9 +5000,17 @@ test file_store__restart_and_interrupted_write {
         ret 28;
     }
     var corrupt: file_store.Store;
-    if (!problem.failed(file_store.open_store(?corrupt, account_path,
+    if (!problem.failed(file_store.open_store(?corrupt, a, account_path,
         certificate_path))) { ret 29; }
 
+    # every store gives back what it took, the one that did not open included
+    file_store.close_store(?store);
+    file_store.close_store(?reopened);
+    file_store.close_store(?crashed);
+    file_store.close_store(?settled);
+    file_store.close_store(?final_store);
+    file_store.close_store(?corrupt);
+    if (!testing.clean(?tracked)) { ret 30; }
     fs.remove_file(account_path);
     fs.remove_file(certificate_path);
     ret 0;
@@ -5030,8 +5052,13 @@ test file_store__concurrent_writers {
     var private_key:      jose.PrivateKey;
     if (!es_keys(?public_key, ?private_key, ?private_bytes[0],
         ?public_bytes[0])) { ret 1; }
+    var tracked: testing.Testing;
+    if (!fixed_ok(testing.init(?tracked))) { ret 98; }
+    fin { testing.dnit(?tracked); }
+    val a: *A.Allocator = testing.allocator_of(?tracked);
+
     var store: file_store.Store;
-    if (problem.failed(file_store.open_store(?store, account_path,
+    if (problem.failed(file_store.open_store(?store, a, account_path,
         certificate_path))) { ret 2; }
 
     # two managers over one store share its gate, so the one-active-transaction
@@ -5081,7 +5108,7 @@ test file_store__concurrent_writers {
     var settled:         file_store.Store;
     var settled_manager: storage.Manager;
     var snapshot:        storage.Snapshot;
-    if (problem.failed(file_store.open_store(?settled, account_path,
+    if (problem.failed(file_store.open_store(?settled, a, account_path,
         certificate_path)) ||
         problem.failed(storage.init_manager(?settled_manager,
         file_store.descriptor(?settled))) ||
@@ -5091,6 +5118,9 @@ test file_store__concurrent_writers {
     }
     if (snapshot.status != storage.SUCCESS || snapshot.has_pending ||
         snapshot.current.generation != 1) { ret 10; }
+    file_store.close_store(?store);
+    file_store.close_store(?settled);
+    if (!testing.clean(?tracked)) { ret 11; }
 
     fs.remove_file(account_path);
     fs.remove_file(certificate_path);
@@ -5158,5 +5188,1314 @@ test renewal_info__identifiers_urls_windows {
         window.start_unix != 1767323045 ||
         window.end_unix != 1767927845 ||
         window.retry_after_seconds != 21600) { ret 7; }
+    ret 0;
+}
+
+# text built up in caller storage. a piece that does not fit leaves `len` past
+# the capacity, which every user checks once at the end
+#[testing]
+rec Text {
+    data: *u8;
+    cap:  usize;
+    len:  usize;
+}
+
+#[testing]
+fun text_put(text: *Text, value: str) {
+    val len: usize = str_len(value);
+    if (text.len <= text.cap && len <= text.cap - text.len) {
+        copy(?text.data[text.len], value, len);
+    }
+    text.len = text.len + len;
+}
+
+#[testing]
+fun text_run(text: *Text, value: u8, count: usize) {
+    if (text.len <= text.cap && count <= text.cap - text.len) {
+        fill(?text.data[text.len], value, count);
+    }
+    text.len = text.len + count;
+}
+
+# three decimal digits, so every numbered name has the same length
+#[testing]
+fun text_number(text: *Text, value: usize) {
+    var digits: [4]u8;
+    digits[0] = ('0'::usize + (value / 100) % 10)::u8;
+    digits[1] = ('0'::usize + (value / 10) % 10)::u8;
+    digits[2] = ('0'::usize + value % 10)::u8;
+    digits[3] = 0;
+    text_put(text, ?digits[0]);
+}
+
+#[testing]
+fun text_view(text: *Text) view.View {
+    ret view.view(text.data, text.len);
+}
+
+test order__more_names_and_authorizations_than_any_authority_took {
+    var name_bytes: [4096]u8;
+    var name_text:  Text  = Text{data: ?name_bytes[0], cap: 4096, len: 0};
+    var names:      [150]identifier.Identifier;
+    var i:          usize = 0;
+    for (i < 150) {
+        val start: usize = name_text.len;
+        text_put(?name_text, "n");
+        text_number(?name_text, i);
+        text_put(?name_text, ".example.com");
+        names[i] = identifier.Identifier{kind: identifier.DNS,
+            value: view.view(?name_bytes[start], 16)};
+        i = i + 1;
+    }
+    var configured: order.Limits = order.limits_default();
+    configured.max_json_scratch = 262144;
+    val request: order.Request = order.Request{identifiers: ?names[0],
+        len: 150, not_before: view.view(nil, 0), not_after: view.view(nil, 0)};
+    var payload: [16384]u8;
+    val encoded: order.Operation = order.encode(request,
+        identifier.policy_default(), configured,
+        contracts.Buffer{data: ?payload[0], capacity: 16384});
+    if (problem.failed(encoded.error)) { ret 1; }
+
+    # the bound is what the caller set
+    configured.max_identifiers = 149;
+    if (order.encode(request, identifier.policy_default(), configured,
+        contracts.Buffer{data: ?payload[0], capacity: 16384}).error.code !=
+        problem.INVALID_INPUT) { ret 2; }
+
+    # rfc 8555 section 7.1.3 leaves the authorizations to the authority, so
+    # they may outnumber the names
+    var body_bytes: [32768]u8;
+    var body:       Text = Text{data: ?body_bytes[0], cap: 32768, len: 0};
+    text_put(?body, "{\"status\":\"pending\",\"expires\":\"2026-01-01T00:00:00.");
+    text_run(?body, '0', 80);
+    text_put(?body, "Z\",\"identifiers\":[");
+    i = 0;
+    for (i < 150) {
+        if (i != 0) { text_put(?body, ","); }
+        text_put(?body, "{\"type\":\"dns\",\"value\":\"n");
+        text_number(?body, i);
+        text_put(?body, ".example.com\"}");
+        i = i + 1;
+    }
+    text_put(?body, "],\"authorizations\":[");
+    i = 0;
+    for (i < 170) {
+        if (i != 0) { text_put(?body, ","); }
+        text_put(?body, "\"https://example.com/authz/");
+        text_number(?body, i);
+        text_put(?body, "\"");
+        i = i + 1;
+    }
+    text_put(?body, "],\"finalize\":\"https://example.com/finalize/1\"}");
+    if (body.len > body.cap) { ret 3; }
+    configured.max_identifiers = 150;
+    var fields: field.Fields;
+    empty_fields(?fields);
+    var scratch:        [262144]u8;
+    var text:           [16384]u8;
+    var parsed_names:   [150]identifier.Identifier;
+    var authorizations: [170]view.View;
+    var parsed:         order.Order;
+    val storage:        order.Storage = order.Storage{data: ?text[0],
+        capacity:       16384,
+        identifiers:    ?parsed_names[0], identifier_capacity: 150,
+        authorizations: ?authorizations[0], authorization_capacity: 170};
+    val known: view.View = view.view("https://example.com/order/1", 27);
+    if (problem.failed(order.parse(response(status.OK, ?fields,
+        text_view(?body)), known, identifier.policy_default(), configured,
+        ?scratch[0], 262144, storage, ?parsed))) { ret 4; }
+    if (parsed.identifier_len != 150 || parsed.authorization_len != 170 ||
+        parsed.expires.len != 101 ||
+        !identifier.same(parsed.identifiers[149], names[149]) ||
+        !equal(parsed.authorization_urls[169].data,
+        "https://example.com/authz/169", 29)) { ret 5; }
+
+    # the storage given bounds the authorizations, and the limit the names
+    var narrow: order.Storage = storage;
+    narrow.authorization_capacity = 169;
+    if (order.parse(response(status.OK, ?fields, text_view(?body)), known,
+        identifier.policy_default(), configured, ?scratch[0], 262144, narrow,
+        ?parsed).code != problem.OUTPUT_TOO_SMALL) { ret 6; }
+    configured.max_identifiers = 149;
+    if (order.parse(response(status.OK, ?fields, text_view(?body)), known,
+        identifier.policy_default(), configured, ?scratch[0], 262144, storage,
+        ?parsed).code != problem.OUTPUT_TOO_SMALL) { ret 7; }
+    ret 0;
+}
+
+test order__many_challenges_of_unknown_types {
+    var body_bytes: [8192]u8;
+    var body:       Text = Text{data: ?body_bytes[0], cap: 8192, len: 0};
+    text_put(?body, "{\"status\":\"pending\",\"identifier\":{\"type\":\"dns\",\"value\":\"a.example\"},\"challenges\":[");
+    var i: usize = 0;
+    for (i < 20) {
+        text_put(?body, "{\"type\":\"a-challenge-type-with-a-name-over-32-bytes-");
+        text_number(?body, i);
+        text_put(?body, "\",\"url\":\"https://example.com/chall/");
+        text_number(?body, i);
+        text_put(?body, "\",\"status\":\"pending\"},");
+        i = i + 1;
+    }
+    text_put(?body, "{\"type\":\"http-01\",\"url\":\"https://example.com/chall/last\",\"status\":\"pending\",\"token\":\"LoqXcYV8q5ONbJQxbmR7SCTNo3tiAXDfowyjxAjEuX0\"}]}");
+    if (body.len > body.cap) { ret 1; }
+    var fields: field.Fields;
+    empty_fields(?fields);
+    var scratch:    [65536]u8;
+    var text:       [8192]u8;
+    var challenges: [21]challenge.Challenge;
+    var parsed:     order.Authorization;
+    if (problem.failed(order.parse_authorization(response(status.OK, ?fields,
+        text_view(?body)), view.view("https://example.com/authz/1", 27),
+        identifier.policy_default(), order.limits_default(), ?scratch[0],
+        65536, order.AuthorizationStorage{data: ?text[0], capacity: 8192,
+        challenges: ?challenges[0], challenge_capacity: 21}, ?parsed))) {
+        ret 2;
+    }
+    if (parsed.challenge_len != 21 || parsed.challenges[0].typ != 0) { ret 3; }
+    if (order.select_challenge(parsed, challenge.HTTP_01) !=
+        ?challenges[20]) { ret 4; }
+    ret 0;
+}
+
+test certificate__csr_over_sixteen_kilobytes {
+    var private_bytes: [32]^u8;
+    var public_bytes:  [65]u8;
+    var public_key:    jose.PublicKey;
+    var private_key:   jose.PrivateKey;
+    if (!es_keys(?public_key, ?private_key, ?private_bytes[0],
+        ?public_bytes[0])) { ret 1; }
+    var spki:       [128]u8;
+    val spki_len:   usize = p256_spki(?public_bytes[0], ?spki[0]);
+    var name_bytes: [20480]u8;
+    var name_text:  Text  = Text{data: ?name_bytes[0], cap: 20480, len: 0};
+    var names:      [150]identifier.Identifier;
+    var i:          usize = 0;
+    for (i < 150) {
+        val start: usize = name_text.len;
+        text_put(?name_text, "n");
+        text_number(?name_text, i);
+        text_run(?name_text, 'a', 56);
+        text_put(?name_text, ".");
+        text_run(?name_text, 'b', 50);
+        text_put(?name_text, ".example.com");
+        names[i] = identifier.Identifier{kind: identifier.DNS,
+            value: view.view(?name_bytes[start], name_text.len - start)};
+        i = i + 1;
+    }
+    if (name_text.len > name_text.cap) { ret 2; }
+    var csr_key: CsrKey;
+    set_private(?csr_key.private_bytes[0]);
+    val signer: certificate.CsrSigner[CsrKey] = certificate.CsrSigner[CsrKey]{
+        ctx:            ?csr_key, sign: csr_sign_p256,
+        algorithm:      certificate.ECDSA_P256_SHA256,
+        public_key_der: view.view(?spki[0], spki_len)
+    };
+    var work:   [32768]u8;
+    var output: [32768]u8;
+    val csr:    certificate.Operation = certificate.encode_csr[CsrKey](
+        ?names[0], 150, identifier.policy_default(), signer,
+        contracts.Buffer{data: ?work[0], capacity: 32768},
+        contracts.Buffer{data: ?output[0], capacity: 32768});
+    if (problem.failed(csr.error) || csr.written <= 16384) { ret 3; }
+
+    # the signature covers the whole request info
+    var tag:        u8    = 0;
+    var body_at:    usize = 0;
+    var body_len:   usize = 0;
+    var next:       usize = 0;
+    var info_at:    usize = 0;
+    var info_len:   usize = 0;
+    var after_info: usize = 0;
+    var skip_at:    usize = 0;
+    var skip_len:   usize = 0;
+    var after_skip: usize = 0;
+    var signed_at:  usize = 0;
+    var signed_len: usize = 0;
+    if (!der_element(?output[0], csr.written, 0, ?tag, ?body_at, ?body_len,
+        ?next) || next != csr.written ||
+        !der_element(?output[0], next, body_at, ?tag, ?info_at, ?info_len,
+        ?after_info) ||
+        !der_element(?output[0], next, after_info, ?tag, ?skip_at, ?skip_len,
+        ?after_skip) ||
+        !der_element(?output[0], next, after_skip, ?tag, ?signed_at,
+        ?signed_len, ?next)) { ret 4; }
+    if (signature.verify_ecdsa_p256_sha256(
+        contracts.Bytes{data: ?public_bytes[0], len: 65},
+        contracts.Bytes{data: ?output[body_at], len: after_info - body_at},
+        contracts.Bytes{data: ?output[signed_at + 1],
+        len: signed_len - 1}) != contracts.OK) { ret 5; }
+
+    # it finalizes an order too, and the caller's buffer is what runs out
+    var payload: [32768]u8;
+    if (problem.failed(certificate.encode_finalize(csr.value,
+        contracts.Buffer{data: ?payload[0], capacity: 32768}).error)) { ret 6; }
+    if (certificate.encode_csr[CsrKey](?names[0], 150,
+        identifier.policy_default(), signer,
+        contracts.Buffer{data: ?work[0], capacity: 32768},
+        contracts.Buffer{data: ?output[0], capacity: 16384}).error.code !=
+        problem.OUTPUT_TOO_SMALL) { ret 7; }
+    ret 0;
+}
+
+test certificate__chain_bounded_by_its_storage {
+    # twelve certificates, all of them kept
+    var body_bytes: [16384]u8;
+    var body:       Text  = Text{data: ?body_bytes[0], cap: 16384, len: 0};
+    var i:          usize = 0;
+    for (i < 12) {
+        text_put(?body, leaf_pem());
+        text_put(?body, "\n");
+        i = i + 1;
+    }
+    if (body.len > body.cap) { ret 1; }
+    var certificates: [12]certificate.Certificate;
+    var der:          [8192]u8;
+    var chain:        certificate.Chain;
+    if (problem.failed(certificate.parse_chain(text_view(?body),
+        ?certificates[0], 12, ?der[0], 8192, ?chain)) || chain.len != 12) {
+        ret 2;
+    }
+    var requested: [3]identifier.Identifier;
+    requested[0] = identifier.Identifier{kind: identifier.DNS,
+        value: view.view("a.example.com", 13)};
+    requested[1] = identifier.Identifier{kind: identifier.DNS,
+        value: view.view("*.b.example.com", 15)};
+    requested[2] = identifier.Identifier{kind: identifier.IP,
+        value: view.view("192.0.2.7", 9)};
+    var names:  [4]identifier.Identifier;
+    var parsed: certificate.Parsed;
+    if (problem.failed(certificate.verify_issued(chain, ?requested[0], 3,
+        ?names[0], 4, ?parsed))) { ret 3; }
+    if (certificate.parse_chain(text_view(?body), ?certificates[0], 11,
+        ?der[0], 8192, ?chain).code != problem.OUTPUT_TOO_SMALL) { ret 4; }
+
+    # one certificate past 64 KiB, and the sizes around a decoding step
+    var source: [70000]u8;
+    i = 0;
+    for (i < 70000) {
+        source[i] = (i * 7 + i / 251)::u8;
+        i         = i + 1;
+    }
+    val sizes:   [8]usize = [8]usize{1, 47, 48, 49, 95, 96, 97, 70000};
+    var encoded: [100000]u8;
+    var decoded: [70100]u8;
+    i = 0;
+    for (i < 8) {
+        val size: usize = sizes[i];
+        copy(?encoded[0], "-----BEGIN CERTIFICATE-----\n", 28);
+        val len: usize = base64.encode(?source[0], size, ?encoded[28],
+            100000 - 28);
+        copy(?encoded[28 + len], "\n-----END CERTIFICATE-----", 26);
+        if (len == 0 || problem.failed(certificate.parse_chain(
+            view.view(?encoded[0], 54 + len), ?certificates[0], 1,
+            ?decoded[0], 70100, ?chain)) || chain.len != 1 ||
+            chain.certificates[0].der.len != size ||
+            !equal(chain.certificates[0].der.data, ?source[0], size)) {
+            ret 10 + i::i32;
+        }
+        i = i + 1;
+    }
+
+    # padding ends a certificate, so nothing may follow it
+    copy(?encoded[0], "-----BEGIN CERTIFICATE-----\n", 28);
+    fill(?encoded[28], 'A', 128);
+    encoded[28 + 63] = '=';
+    copy(?encoded[28 + 128], "-----END CERTIFICATE-----", 25);
+    if (!problem.failed(certificate.parse_chain(view.view(?encoded[0], 181),
+        ?certificates[0], 1, ?decoded[0], 70100, ?chain))) { ret 20; }
+    ret 0;
+}
+
+test certificate__alternates_bounded_by_their_storage {
+    var header_bytes: [8192]u8;
+    var header:       Text  = Text{data: ?header_bytes[0], cap: 8192, len: 0};
+    var i:            usize = 0;
+    for (i < 12) {
+        if (i != 0) { text_put(?header, ", "); }
+        text_put(?header, "<https://example.com/");
+        if (i == 11) { text_run(?header, 'a', 5000); }
+        text_number(?header, i);
+        text_put(?header, ">;rel=\"alternate\"");
+        i = i + 1;
+    }
+    if (header.len > header.cap) { ret 1; }
+    var items:  [1]field.Field;
+    var fields: field.Fields = field.init(?items[0], 1,
+        field.limits(1, 65536, 256, 8192));
+    items[0] = field.Field{name: view.view("Link", 4),
+        value: text_view(?header), sensitive: false};
+    fields.len = 1;
+    var text:       [8192]u8;
+    var urls:       [12]view.View;
+    var alternates: certificate.Alternates;
+    if (problem.failed(certificate.parse_alternates(
+        response(status.OK, ?fields, view.view(nil, 0)), 8192, ?text[0],
+        8192, ?urls[0], 12, ?alternates)) || alternates.len != 12 ||
+        alternates.urls[11].len != 5023) { ret 2; }
+    if (!problem.failed(certificate.parse_alternates(
+        response(status.OK, ?fields, view.view(nil, 0)), 4096, ?text[0],
+        8192, ?urls[0], 12, ?alternates))) { ret 3; }
+    ret 0;
+}
+
+test client__urls_as_long_as_the_caller_allows {
+    var body_bytes: [16384]u8;
+    var body:       Text = Text{data: ?body_bytes[0], cap: 16384, len: 0};
+    text_put(?body, "{\"newNonce\":\"https:\\/\\/example.com/");
+    text_run(?body, 'n', 5000);
+    text_put(?body, "\",\"newAccount\":\"https://example.com/a\",\"newOrder\":\"https://example.com/o\",\"meta\":{\"termsOfService\":\"data:,");
+    text_run(?body, 't', 5000);
+    text_put(?body, "\"}}");
+    if (body.len > body.cap) { ret 1; }
+    var fields: field.Fields;
+    empty_fields(?fields);
+    var scratch: [65536]u8;
+    var text:    [16384]u8;
+    var caa:     [1]view.View;
+    val storage: client.DirectoryStorage = client.DirectoryStorage{
+        data: ?text[0], capacity: 16384, caa_items: ?caa[0], caa_capacity: 1
+    };
+    var directory:  client.Directory;
+    var configured: client.Limits = client.limits_default();
+    fill(?text[0], 0x5a, 16384);
+    if (client.parse_directory(response(status.OK, ?fields, text_view(?body)),
+        configured, ?scratch[0], 65536, storage, ?directory).code !=
+        problem.INVALID_DIRECTORY || !filled(?text[0], 0x5a, 16384)) { ret 2; }
+    configured.max_url_bytes = 8192;
+    if (problem.failed(client.parse_directory(response(status.OK, ?fields,
+        text_view(?body)), configured, ?scratch[0], 65536, storage,
+        ?directory))) { ret 3; }
+    if (directory.new_nonce_url.len != 5020 || directory.terms_url.len != 5006 ||
+        !equal(directory.new_nonce_url.data, "https://example.com/nnn", 23)) {
+        ret 4;
+    }
+
+    # an account with more and longer contacts, and a long orders url
+    body.len = 0;
+    text_put(?body, "{\"status\":\"valid\",\"orders\":\"https://example.com/");
+    text_run(?body, 'o', 5000);
+    text_put(?body, "\",\"contact\":[\"urn:");
+    text_run(?body, 'c', 5000);
+    text_put(?body, "\"");
+    var i: usize = 0;
+    for (i < 70) {
+        text_put(?body, ",\"mailto:u");
+        text_number(?body, i);
+        text_put(?body, "@example.com\"");
+        i = i + 1;
+    }
+    text_put(?body, "]}");
+    if (body.len > body.cap) { ret 5; }
+    var limits: account.Limits = account.Limits{
+        max_response_bytes:       65536, max_json_scratch: 65536,
+        max_json_depth:           16, max_json_values: 512,
+        max_json_key_bytes:       128,
+        max_json_key_comparisons: 4096, max_url_bytes: 8192,
+        max_contacts:             71, max_contact_bytes: 8192,
+        response_fields:          field.limits(4, 65536, 256, 8192)
+    };
+    var contacts: [71]view.View;
+    var parsed:   account.Account;
+    if (problem.failed(account.parse(account.UPDATE_CONTACT,
+        response(status.OK, ?fields, text_view(?body)),
+        view.view("https://example.com/acct/1", 26), limits, ?scratch[0],
+        65536, account.Storage{data: ?text[0], capacity: 16384,
+        contacts: ?contacts[0], contact_capacity: 71}, ?parsed))) { ret 6; }
+    if (parsed.contact_len != 71 || parsed.contacts[0].len != 5004 ||
+        parsed.orders_url.len != 5020 || !account.same(parsed, parsed)) {
+        ret 7;
+    }
+    limits.max_contacts = 70;
+    if (account.parse(account.UPDATE_CONTACT,
+        response(status.OK, ?fields, text_view(?body)),
+        view.view("https://example.com/acct/1", 26), limits, ?scratch[0],
+        65536, account.Storage{data: ?text[0], capacity: 16384,
+        contacts: ?contacts[0], contact_capacity: 71}, ?parsed).code !=
+        problem.OUTPUT_TOO_SMALL) { ret 8; }
+
+    # what is parsed can be sent back
+    var output: [16384]u8;
+    if (problem.failed(account.encode(account.UPDATE_CONTACT,
+        account.Request{contacts: ?contacts[0], contact_len: 71,
+        terms_of_service_agreed:  false, only_return_existing: false,
+        external_account_binding: external_account.none()},
+        contracts.Buffer{data: ?output[0], capacity: 16384}).error)) { ret 9; }
+    ret 0;
+}
+
+test external_account__long_key_identity {
+    var private_bytes: [32]^u8;
+    var public_bytes:  [65]u8;
+    var public_key:    jose.PublicKey;
+    var private_key:   jose.PrivateKey;
+    if (!es_keys(?public_key, ?private_key, ?private_bytes[0],
+        ?public_bytes[0])) { ret 1; }
+    var mac_key: [5000]^u8;
+    var key_id:  [6000]u8;
+    fill(?key_id[0], 'k', 6000);
+    var work:   [32768]u8;
+    var output: [32768]u8;
+    val bound:  external_account.Operation = external_account.encode(
+        external_account.Binding{algorithm: external_account.HS256,
+        key_id:       view.view(?key_id[0], 6000),
+        mac_key:      contracts.SecretBytes{data: ?mac_key[0], len: 5000},
+        secret_owner: ?mac_key[0]}, public_key,
+        view.view("https://example.com/acme/new-account", 36),
+        contracts.Buffer{data: ?work[0], capacity: 32768},
+        contracts.Buffer{data: ?output[0], capacity: 32768});
+    if (problem.failed(bound.error) ||
+        !external_account.operation_valid(bound)) { ret 2; }
+    ret 0;
+}
+
+test renewal_info__long_authority_key_identifier {
+    # rfc 5280 leaves the length of a key identifier to the authority. the
+    # certificate holds only what the identifier is read from
+    var der:  [82]u8;
+    val head: [31]u8 = [31]u8{0x30, 0x50, 0x30, 0x4e, 0x02, 0x01, 0x01,
+        0x30, 0x00, 0x30, 0x00, 0x30, 0x00, 0x30, 0x00, 0x30, 0x00,
+        0xa3, 0x3f, 0x30, 0x3d, 0x30, 0x3b, 0x06, 0x03, 0x55, 0x1d, 0x23,
+        0x04, 0x34, 0x30};
+    copy(?der[0], ?head[0], 31);
+    der[31] = 0x32;
+    der[32] = 0x80;
+    der[33] = 0x30;
+    fill(?der[34], 0xff, 48);
+    var output: [128]u8;
+    val id:     renewal_info.Operation = renewal_info.certificate_id(
+        view.view(?der[0], 82),
+        contracts.Buffer{data: ?output[0], capacity: 128});
+    if (problem.failed(id.error) || id.written != 67 ||
+        !filled(?output[0], '_', 64) || !equal(?output[64], ".AQ", 3)) {
+        ret 1;
+    }
+    var url: [256]u8;
+    if (problem.failed(renewal_info.request_url(
+        view.view("https://example.com/ari", 23), id.value, 4096,
+        contracts.Buffer{data: ?url[0], capacity: 256}).error)) { ret 2; }
+    if (renewal_info.certificate_id(view.view(?der[0], 82),
+        contracts.Buffer{data: ?url[0], capacity: 66}).error.code !=
+        problem.OUTPUT_TOO_SMALL) { ret 3; }
+    ret 0;
+}
+
+# the bytes of a hexadecimal text
+#[testing]
+fun from_hex(text: str, output: *u8) usize {
+    val len: usize = str_len(text) / 2;
+    var i:   usize = 0;
+    for (i < len * 2) {
+        var digit: u8 = text[i] - '0';
+        if (text[i] >= 'a') { digit = text[i] - 'a' + 10; }
+        output[i / 2] = (output[i / 2] << 4) | digit;
+        i             = i + 1;
+    }
+    ret len;
+}
+
+# whether a file holds exactly these bytes
+#[testing]
+fun file_is(path: *u8, expected: *u8, len: usize) bool {
+    var raw:     [8192]u8;
+    var raw_len: usize = 0;
+    ret read_raw(path, ?raw[0], 8192, ?raw_len) && raw_len == len &&
+        equal(?raw[0], expected, len);
+}
+
+# a store account document of 0.24.0: an rsa credential committed at generation
+# one with two contacts, and an es256 one staged to replace it
+#[testing]
+fun account_document() str {
+    ret "4d41434841434d45000000010001000000000000000002fab903c6d3f41f376a9fc33734e79705f47d5ce711deca85e41ad078c915ea67f3000000000000000400000000000000010000000000000004000000000000000100000000000000010000000000000001000000000000000100000000000000010000000000000003000000000000001f68747470733a2f2f6578616d706c652e636f6d2f61636d652f616363742f37000000000000002068747470733a2f2f6578616d706c652e636f6d2f61636d652f6f72646572732f0000000000000100a7fb5e3713bc6f2d9ea6b262bb79e04457deac4b9229e93f2e6cf224292881f3af25a5219bb27f48d377c7368d347a43bf0b27c35b2e70e21c931ccec9203e7ea029541091a3a478cd0e39c7f85386e39ca8a2ccb383efe0d9e0a0eabe95bbb84e8efa15f385c2076baaa28fa0ea298af2f2a3e0a6be6adc12f4f6d6e065fcc28d789c3f2ddaa4544e98c879a705d11281c1926a6c052b005e17950066baf79830fb1d334547a38ee4704da2441d39667f53f3c5a191a1ad8a77e8986f9cd01ec26d4c0da22d8ec91194e59a13799199cb1c13ce79fedb477bf4ff4adfb42f11f9224d14aed8a8d07639f33513d0c8992952a5b8542f94aa3d7e6fcda2be5eb10000000000000003010001000000000000000200000000000000166d61696c746f3a6f6e65406578616d706c652e636f6d00000000000000166d61696c746f3a74776f406578616d706c652e6f726700000000000000010000000000000002000000000000000100000000000000010000000000000001000000000000001f68747470733a2f2f6578616d706c652e636f6d2f61636d652f616363742f37000000000000002068747470733a2f2f6578616d706c652e636f6d2f61636d652f6f72646572732f00000000000000410460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d44622990000000000000000000000000000000200000000000000166d61696c746f3a6f6e65406578616d706c652e636f6d00000000000000166d61696c746f3a74776f406578616d706c652e6f7267";
+}
+
+# a store certificate document of 0.24.0: a record committed at generation one
+# over a wildcard and an ip address, and a second staged to replace it
+#[testing]
+fun certificate_document() str {
+    ret "4d41434841434d45000000010002000000000000000002051986aef31a9c339c7c0ab05d9ba740a88a2e1358af566986918df388f13e2dee0000000000000003000000000000000100000000000000030000000000000001000000000000000100000000000000010000000000000002000000006a920791000000006b08ae91000000000000001169737375652e6578616d706c652e636f6d000000000000001a68747470733a2f2f6578616d706c652e636f6d2f636572742f370000000000000050000306090c0f1215181b1e2124272a2d303336393c3f4245484b4e5154575a5d606366696c6f7275787b7e8184878a8d909396999c9fa2a5a8abaeb1b4b7babdc0c3c6c9cccfd2d5d8dbdee1e4e7eaed0000000000000002000000000000000100000000000000132a2e69737375652e6578616d706c652e636f6d000000000000000200000000000000093139322e302e322e37000000000000000100000000000000020000000000000002000000006a920791000000006b7f5591000000000000001169737375652e6578616d706c652e636f6d000000000000001a68747470733a2f2f6578616d706c652e636f6d2f636572742f370000000000000050000306090c0f1215181b1e2124272a2d303336393c3f4245484b4e5154575a5d606366696c6f7275787b7e8184878a8d909396999c9fa2a5a8abaeb1b4b7babdc0c3c6c9cccfd2d5d8dbdee1e4e7eaed0000000000000001000000000000000100000000000000132a2e69737375652e6578616d706c652e636f6d";
+}
+
+#[testing]
+fun document_credentials(key: jose.PublicKey, contacts: *view.View,
+    owner: ptr, generation: u64) account.Credentials {
+    var value: account.Credentials = store_credentials(key, owner, generation);
+    value.account.contacts    = contacts;
+    value.account.contact_len = 2;
+    ret value;
+}
+
+#[testing]
+fun document_certificate(names: *identifier.Identifier, chain: *u8,
+    owner: ptr) storage.CertificateRecord {
+    ret storage.CertificateRecord{
+        storage_key:       view.view("issue.example.com", 17),
+        certificate_url:   view.view("https://example.com/cert/7", 26),
+        chain_der:         view.view(chain, 80), chain_len: 2,
+        private_key_owner: owner,
+        identifiers:       names, identifier_len: 2,
+        not_before_unix:   1787955089, not_after_unix: 1795731089,
+        generation:        1
+    };
+}
+
+test file_store__documents_of_0_24_0 {
+    var account_bytes:     [512]u8;
+    var certificate_bytes: [512]u8;
+    if (!unique_path(?account_bytes[0], 512, "mach-acme-fs-old-account")
+        || !unique_path(?certificate_bytes[0], 512, "mach-acme-fs-old-cert")) { ret 99; }
+    val account_path:     *u8   = ?account_bytes[0];
+    val certificate_path: *u8   = ?certificate_bytes[0];
+    var old_account:      [1024]u8;
+    var old_certificate:  [1024]u8;
+    val account_len:      usize = from_hex(account_document(), ?old_account[0]);
+    val certificate_len:  usize = from_hex(certificate_document(),
+        ?old_certificate[0]);
+    var tracked: testing.Testing;
+    if (!fixed_ok(testing.init(?tracked))) { ret 98; }
+    fin { testing.dnit(?tracked); }
+    val a: *A.Allocator = testing.allocator_of(?tracked);
+
+    var public_bytes:  [65]u8;
+    var private_bytes: [32]^u8;
+    var es_key:        jose.PublicKey;
+    var es_private:    jose.PrivateKey;
+    if (!es_keys(?es_key, ?es_private, ?private_bytes[0],
+        ?public_bytes[0])) { ret 1; }
+    var rsa_secret:   [256]^u8;
+    var rsa_public:   [256]u8;
+    var rsa_exponent: [3]u8;
+    var rsa_decode:   [256]u8;
+    var rsa_key:      jose.PublicKey;
+    var rsa_private:  jose.PrivateKey;
+    if (!rsa_keys(?rsa_key, ?rsa_private, ?rsa_public[0], ?rsa_exponent[0],
+        ?rsa_secret[0], ?rsa_decode[0])) { ret 2; }
+    var contacts: [2]view.View;
+    contacts[0] = view.view("mailto:one@example.com", 22);
+    contacts[1] = view.view("mailto:two@example.org", 22);
+    var chain: [80]u8;
+    var i:     usize = 0;
+    for (i < 80) {
+        chain[i] = (i * 3)::u8;
+        i        = i + 1;
+    }
+    var names: [2]identifier.Identifier;
+    names[0] = identifier.Identifier{kind: identifier.DNS,
+        value: view.view("*.issue.example.com", 19)};
+    names[1] = identifier.Identifier{kind: identifier.IP,
+        value: view.view("192.0.2.7", 9)};
+
+    # each document reads back, the pending record with it. they are of two
+    # moments, so each is opened alone
+    if (!fs_ok(fs.write_bytes(account_path, ?old_account[0], account_len,
+        384))) { ret 3; }
+    var store: file_store.Store;
+    if (problem.failed(file_store.open_store(?store, a, account_path,
+        certificate_path))) { ret 4; }
+    var manager:  storage.Manager;
+    var accounts: storage.Snapshot;
+    if (problem.failed(storage.init_manager(?manager,
+        file_store.descriptor(?store))) ||
+        problem.failed(storage.recover(?manager,
+        view.view("https://example.com/acme/acct/7", 31), ?accounts))) {
+        ret 5;
+    }
+    if (!accounts.has_pending || accounts.transaction.token != 4 ||
+        accounts.current.generation != 1 || accounts.pending.generation != 2 ||
+        !account.same(accounts.current.account, document_credentials(rsa_key,
+        ?contacts[0], nil, 1).account) ||
+        !account.same(accounts.pending.account, accounts.current.account)) {
+        ret 6;
+    }
+    val old_key: jose.PublicKey = accounts.current.signer.public_key;
+    val new_key: jose.PublicKey = accounts.pending.signer.public_key;
+    if (old_key.algorithm != jose.PS256 || old_key.rsa.modulus.len != 256 ||
+        !equal(old_key.rsa.modulus.data, ?rsa_public[0], 256) ||
+        old_key.rsa.exponent.len != 3 ||
+        !equal(old_key.rsa.exponent.data, ?rsa_exponent[0], 3) ||
+        new_key.algorithm != jose.ES256 || new_key.value.len != 65 ||
+        !equal(new_key.value.data, ?public_bytes[0], 65)) { ret 7; }
+    file_store.close_store(?store);
+    fs.remove_file(account_path);
+    if (!fs_ok(fs.write_bytes(certificate_path, ?old_certificate[0],
+        certificate_len, 384)) ||
+        problem.failed(file_store.open_store(?store, a, account_path,
+        certificate_path))) { ret 19; }
+    var restarted:    storage.Manager;
+    var certificates: storage.CertificateSnapshot;
+    if (problem.failed(storage.init_manager(?restarted,
+        file_store.descriptor(?store))) ||
+        problem.failed(storage.recover_certificate(?restarted,
+        view.view("issue.example.com", 17), ?certificates)) ||
+        !certificates.has_pending || certificates.transaction.token != 3) {
+        ret 8;
+    }
+    val held:   storage.CertificateRecord = certificates.current;
+    val staged: storage.CertificateRecord = certificates.pending;
+    if (held.generation != 1 || held.chain_len != 2 ||
+        held.chain_der.len != 80 ||
+        !equal(held.chain_der.data, ?chain[0], 80) ||
+        held.not_before_unix != 1787955089 ||
+        held.not_after_unix != 1795731089 || held.identifier_len != 2 ||
+        !identifier.same(held.identifiers[0], names[0]) ||
+        !identifier.same(held.identifiers[1], names[1]) ||
+        !equal(held.certificate_url.data, "https://example.com/cert/7", 26) ||
+        staged.generation != 2 || staged.identifier_len != 1 ||
+        staged.not_after_unix != 1803507089) { ret 9; }
+    file_store.close_store(?store);
+    if (!testing.clean(?tracked)) { ret 10; }
+
+    # the same transactions write the same bytes, so 0.24.0 reads this back too
+    fs.remove_file(account_path);
+    fs.remove_file(certificate_path);
+    var writer:  file_store.Store;
+    var writing: storage.Manager;
+    if (problem.failed(file_store.open_store(?writer, a, account_path,
+        certificate_path)) ||
+        problem.failed(storage.init_manager(?writing,
+        file_store.descriptor(?writer)))) { ret 11; }
+    val owner: ptr           = file_store.secret_owner(?writer);
+    val save:  storage.Write = storage.begin_save(?writing, 0,
+        document_credentials(rsa_key, ?contacts[0], owner, 1));
+    if (problem.failed(save.error) ||
+        problem.failed(storage.commit_write(?writing, save))) { ret 12; }
+    var record: storage.CertificateRecord = document_certificate(?names[0],
+        ?chain[0], owner);
+    val install: storage.Write = storage.begin_replace_certificate(?writing,
+        0, record);
+    if (problem.failed(install.error) ||
+        problem.failed(storage.commit_certificate(?writing, install))) {
+        ret 13;
+    }
+    record.generation     = 2;
+    record.not_after_unix = 1803507089;
+    record.identifier_len = 1;
+    val renewal: storage.Write = storage.begin_replace_certificate(?writing,
+        1, record);
+    if (problem.failed(renewal.error) || !file_is(certificate_path,
+        ?old_certificate[0], certificate_len)) { ret 14; }
+    if (problem.failed(storage.abort_certificate(?writing, renewal))) {
+        ret 15;
+    }
+    if (problem.failed(storage.recover(?writing,
+        view.view("https://example.com/acme/acct/7", 31), ?accounts))) {
+        ret 16;
+    }
+    var next: account.Credentials = accounts.current;
+    next.signer     = jose.signer(es_key);
+    next.generation = 2;
+    if (problem.failed(storage.begin_replace(?writing, accounts.current,
+        next).error) || !file_is(account_path, ?old_account[0],
+        account_len)) { ret 17; }
+    file_store.close_store(?writer);
+    if (!testing.clean(?tracked)) { ret 18; }
+    fs.remove_file(account_path);
+    fs.remove_file(certificate_path);
+    ret 0;
+}
+
+test file_store__records_as_large_as_they_come {
+    var account_bytes:     [512]u8;
+    var certificate_bytes: [512]u8;
+    if (!unique_path(?account_bytes[0], 512, "mach-acme-fs-large-account")
+        || !unique_path(?certificate_bytes[0], 512, "mach-acme-fs-large-cert")) { ret 99; }
+    val account_path:     *u8 = ?account_bytes[0];
+    val certificate_path: *u8 = ?certificate_bytes[0];
+    var tracked:          testing.Testing;
+    if (!fixed_ok(testing.init(?tracked))) { ret 98; }
+    fin { testing.dnit(?tracked); }
+    val a:             *A.Allocator = testing.allocator_of(?tracked);
+    var public_bytes:  [65]u8;
+    var private_bytes: [32]^u8;
+    var public_key:    jose.PublicKey;
+    var private_key:   jose.PrivateKey;
+    if (!es_keys(?public_key, ?private_key, ?private_bytes[0],
+        ?public_bytes[0])) { ret 1; }
+
+    var name_bytes: [4096]u8;
+    var name_text:  Text  = Text{data: ?name_bytes[0], cap: 4096, len: 0};
+    var names:      [150]identifier.Identifier;
+    var contacts:   [40]view.View;
+    var i:          usize = 0;
+    for (i < 150) {
+        val start: usize = name_text.len;
+        text_put(?name_text, "n");
+        text_number(?name_text, i);
+        text_put(?name_text, ".example.com");
+        names[i] = identifier.Identifier{kind: identifier.DNS,
+            value: view.view(?name_bytes[start], 16)};
+        i = i + 1;
+    }
+    i = 0;
+    for (i < 40) {
+        val start: usize = name_text.len;
+        text_put(?name_text, "mailto:u");
+        text_number(?name_text, i);
+        text_put(?name_text, "@example.com");
+        contacts[i] = view.view(?name_bytes[start], name_text.len - start);
+        i           = i + 1;
+    }
+    if (name_text.len > name_text.cap) { ret 2; }
+    var url_bytes: [6000]u8;
+    var url:       Text = Text{data: ?url_bytes[0], cap: 6000, len: 0};
+    text_put(?url, "https://example.com/");
+    text_run(?url, 'u', 5000);
+    var chain: [200000]u8;
+    i = 0;
+    for (i < 200000) {
+        chain[i] = (i * 13)::u8;
+        i        = i + 1;
+    }
+
+    var store:   file_store.Store;
+    var manager: storage.Manager;
+    if (problem.failed(file_store.open_store(?store, a, account_path,
+        certificate_path)) || testing.live_count(?tracked) != 0 ||
+        problem.failed(storage.init_manager(?manager,
+        file_store.descriptor(?store)))) { ret 3; }
+    var credentials: account.Credentials = store_credentials(public_key,
+        file_store.secret_owner(?store), 1);
+    credentials.account.url         = text_view(?url);
+    credentials.account.contacts    = ?contacts[0];
+    credentials.account.contact_len = 40;
+    val save: storage.Write = storage.begin_save(?manager, 0, credentials);
+    if (problem.failed(save.error) ||
+        problem.failed(storage.commit_write(?manager, save))) { ret 4; }
+    val write: storage.Write = storage.begin_replace_certificate(?manager, 0,
+        storage.CertificateRecord{
+        storage_key:       view.view(?url_bytes[8], 5012),
+        certificate_url:   text_view(?url),
+        chain_der:         view.view(?chain[0], 200000), chain_len: 12,
+        private_key_owner: file_store.secret_owner(?store),
+        identifiers:       ?names[0], identifier_len: 150,
+        not_before_unix:   1, not_after_unix: 2, generation: 1
+    });
+    if (problem.failed(write.error) ||
+        problem.failed(storage.commit_certificate(?manager, write))) { ret 5; }
+
+    # each record holds its own size and nothing else does
+    if (testing.live_count(?tracked) != 2 ||
+        testing.live_byte_count(?tracked) !=
+        40 * $size_of(view.View) + 5020 + 32 + 65 + 40 * 23 +
+        150 * $size_of(identifier.Identifier) + 5012 + 5020 + 200000 +
+        150 * 16) { ret 6; }
+    file_store.close_store(?store);
+    if (!testing.clean(?tracked)) { ret 7; }
+
+    var reopened: file_store.Store;
+    var again:    storage.Manager;
+    var accounts: storage.Snapshot;
+    var held:     storage.CertificateSnapshot;
+    if (problem.failed(file_store.open_store(?reopened, a, account_path,
+        certificate_path)) ||
+        problem.failed(storage.init_manager(?again,
+        file_store.descriptor(?reopened))) ||
+        problem.failed(storage.recover(?again, text_view(?url),
+        ?accounts)) ||
+        problem.failed(storage.recover_certificate(?again,
+        view.view(?url_bytes[8], 5012), ?held))) { ret 8; }
+    if (!account.same(accounts.current.account, credentials.account) ||
+        held.current.identifier_len != 150 || held.current.chain_len != 12 ||
+        held.current.chain_der.len != 200000 ||
+        !equal(held.current.chain_der.data, ?chain[0], 200000)) { ret 9; }
+    i = 0;
+    for (i < 150) {
+        if (!identifier.same(held.current.identifiers[i], names[i])) { ret 10; }
+        i = i + 1;
+    }
+    file_store.close_store(?reopened);
+    if (!testing.clean(?tracked)) { ret 11; }
+    fs.remove_file(account_path);
+    fs.remove_file(certificate_path);
+    ret 0;
+}
+
+# opens a store over one replaced document and tells how many bytes were asked
+# for at most in one request
+#[testing]
+fun refused_open(account_path: *u8, certificate_path: *u8,
+    largest: usize) i32 {
+    var tracked: testing.Testing;
+    if (!fixed_ok(testing.init(?tracked))) { ret 98; }
+    fin { testing.dnit(?tracked); }
+    var store: file_store.Store;
+    if (file_store.open_store(?store, testing.allocator_of(?tracked),
+        account_path, certificate_path).code != problem.STORAGE_FAILED) {
+        ret 1;
+    }
+    if (testing.last_request_size(?tracked) > largest)               { ret 2; }
+    if (file_store.ready((?store)::ptr) || !testing.clean(?tracked)) { ret 3; }
+    file_store.close_store(?store);
+    if (!testing.clean(?tracked)) { ret 4; }
+    ret 0;
+}
+
+test file_store__lengths_checked_before_memory_is_taken {
+    var account_bytes:     [512]u8;
+    var certificate_bytes: [512]u8;
+    if (!unique_path(?account_bytes[0], 512, "mach-acme-fs-lengths-account")
+        || !unique_path(?certificate_bytes[0], 512, "mach-acme-fs-lengths-cert")) { ret 99; }
+    val account_path:     *u8 = ?account_bytes[0];
+    val certificate_path: *u8 = ?certificate_bytes[0];
+    var tracked:          testing.Testing;
+    if (!fixed_ok(testing.init(?tracked))) { ret 98; }
+    fin { testing.dnit(?tracked); }
+    val a:        *A.Allocator = testing.allocator_of(?tracked);
+    var original: [1024]u8;
+    var broken:   [1024]u8;
+    val len:      usize        = from_hex(certificate_document(), ?original[0]);
+
+    # a header that declares more than the file holds takes no memory at all
+    val lengths: [4]u64 = [4]u64{518, 0x7fffffffffffffff, 0xffffffffffffffff,
+        0xffffffffffffffc8};
+    var i: usize = 0;
+    for (i < 4) {
+        copy(?broken[0], ?original[0], len);
+        file_store.put_u64(?broken[0], 16, lengths[i]);
+        if (!fs_ok(fs.write_bytes(certificate_path, ?broken[0], len, 384)) ||
+            refused_open(account_path, certificate_path, 0) != 0) {
+            ret 10 + i::i32;
+        }
+        i = i + 1;
+    }
+
+    # inside a payload whose digest is right, a length or a count past its end
+    # takes no memory beyond the payload's own. these are the storage key, the
+    # chain, the identifier count and an identifier, and then the same of the
+    # pending record
+    val payload: *u8      = ?original[file_store.HEADER_BYTES];
+    val size:    usize    = len - file_store.HEADER_BYTES;
+    val places:  [4]usize = [4]usize{72, 131, 219, 235};
+    val values:  [4]u64   = [4]u64{0xffffffffffffffff, 0x1000000000000000,
+        0x0fffffffffffffff, 4096};
+    i = 0;
+    for (i < 4) {
+        var j: usize = 0;
+        for (j < 4) {
+            copy(?broken[0], payload, size);
+            file_store.put_u64(?broken[0], places[i], values[j]);
+            if (problem.failed(file_store.write_document(a, certificate_path,
+                file_store.DOC_CERTIFICATE, view.view(?broken[0], size))) ||
+                refused_open(account_path, certificate_path, size) != 0) {
+                ret (20 + i * 4 + j)::i32;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+
+    # so do an account's contact count, and bytes left over after both records
+    val account_len: usize = from_hex(account_document(), ?original[0]);
+    copy(?broken[0], payload, account_len - file_store.HEADER_BYTES);
+    fs.remove_file(certificate_path);
+    if (file_store.get_u64(?broken[0], 426) != 2) { ret 40; }
+    file_store.put_u64(?broken[0], 426, 0x2000000000000001);
+    if (problem.failed(file_store.write_document(a, account_path,
+        file_store.DOC_ACCOUNT, view.view(?broken[0],
+        account_len - file_store.HEADER_BYTES))) ||
+        refused_open(account_path, certificate_path,
+        account_len - file_store.HEADER_BYTES) != 0) { ret 41; }
+    copy(?broken[0], payload, account_len - file_store.HEADER_BYTES);
+    if (problem.failed(file_store.write_document(a, account_path,
+        file_store.DOC_ACCOUNT, view.view(?broken[0],
+        account_len - file_store.HEADER_BYTES + 1))) ||
+        refused_open(account_path, certificate_path,
+        account_len) != 0) { ret 42; }
+    if (!testing.clean(?tracked)) { ret 43; }
+    fs.remove_file(account_path);
+    ret 0;
+}
+
+# an allocator that looks at every block it is given back, for a marker that
+# must have been wiped
+#[testing]
+rec Watcher {
+    inner:  A.Allocator;
+    marker: view.View;
+    freed:  usize;
+    found:  usize;
+}
+
+#[testing]
+fun watcher_allocate(ctx: ptr, size: usize, align: usize) opt[ptr] {
+    val watcher: *Watcher = ctx::*Watcher;
+    ret watcher.inner.fn_allocate(watcher.inner.ctx, size, align);
+}
+
+#[testing]
+fun watcher_reallocate(ctx: ptr, p: ptr, old_size: usize, new_size: usize,
+    align: usize) opt[ptr] {
+    val watcher: *Watcher = ctx::*Watcher;
+    ret watcher.inner.fn_reallocate(watcher.inner.ctx, p, old_size, new_size,
+        align);
+}
+
+#[testing]
+fun watcher_deallocate(ctx: ptr, p: ptr, size: usize,
+    align: usize) err[A.Error] {
+    val watcher: *Watcher = ctx::*Watcher;
+    val data:    *u8      = p::*u8;
+    var i:       usize    = 0;
+    for (i + watcher.marker.len <= size) {
+        if (equal(?data[i], watcher.marker.data, watcher.marker.len)) {
+            watcher.found = watcher.found + 1;
+        }
+        i = i + 1;
+    }
+    if (size >= watcher.marker.len) { watcher.freed = watcher.freed + 1; }
+    ret watcher.inner.fn_deallocate(watcher.inner.ctx, p, size, align);
+}
+
+test file_store__document_buffers_are_wiped {
+    var path_bytes: [512]u8;
+    var copy_bytes: [512]u8;
+    if (!unique_path(?path_bytes[0], 512, "mach-acme-fs-wipe")
+        || !unique_path(?copy_bytes[0], 512, "mach-acme-fs-wipe-copy")) { ret 99; }
+    val path:    *u8 = ?path_bytes[0];
+    val backup:  *u8 = ?copy_bytes[0];
+    var tracked: testing.Testing;
+    if (!fixed_ok(testing.init(?tracked))) { ret 98; }
+    fin { testing.dnit(?tracked); }
+    val key:     view.View = view.view("0123456789abcdef-a-private-key", 30);
+    var watcher: Watcher;
+    watcher.inner  = @testing.allocator_of(?tracked);
+    watcher.marker = key;
+    var a: A.Allocator;
+    a.ctx           = (?watcher)::ptr;
+    a.fn_allocate   = watcher_allocate;
+    a.fn_reallocate = watcher_reallocate;
+    a.fn_deallocate = watcher_deallocate;
+
+    # a write, a read and a copy each give their buffers back wiped
+    var document: file_store.Document;
+    if (problem.failed(file_store.write_document(?a, path,
+        file_store.DOC_KEY_GENERATION, key)) ||
+        problem.failed(file_store.read_document(?a, path,
+        file_store.DOC_KEY_GENERATION, ?document)) ||
+        !equal(document.payload.data, key.data, key.len)) { ret 1; }
+    file_store.document_free(?a, ?document);
+    if (problem.failed(file_store.copy_document(?a, path, backup,
+        file_store.DOC_KEY_GENERATION))) { ret 2; }
+    if (watcher.freed < 4 || watcher.found != 0) { ret 3; }
+
+    # so does a write that cannot land, and a read that is refused at the end
+    watcher.freed = 0;
+    var below: [600]u8;
+    val base:  usize = str_len(path);
+    copy(?below[0], path, base);
+    copy(?below[base], "/under-a-file", 14);
+    if (!problem.failed(file_store.write_document(?a, ?below[0],
+        file_store.DOC_KEY_GENERATION, key)) || watcher.freed == 0 ||
+        watcher.found != 0) { ret 4; }
+    var raw:     [256]u8;
+    var raw_len: usize = 0;
+    if (!read_raw(path, ?raw[0], 256, ?raw_len)) { ret 5; }
+    raw[24]       = raw[24] ^ 1;
+    watcher.freed = 0;
+    if (!fs_ok(fs.write_bytes(path, ?raw[0], raw_len, 384)) ||
+        !problem.failed(file_store.read_document(?a, path,
+        file_store.DOC_KEY_GENERATION, ?document)) || watcher.freed == 0 ||
+        watcher.found != 0) { ret 6; }
+    if (!testing.clean(?tracked)) { ret 7; }
+    fs.remove_file(path);
+    fs.remove_file(backup);
+    ret 0;
+}
+
+#[testing]
+rec StoreWalk {
+    account_path:     *u8;
+    certificate_path: *u8;
+    key:              jose.PublicKey;
+    names:            *identifier.Identifier;
+    contacts:         *view.View;
+    chain:            *u8;
+}
+
+# begins a transaction, once more if memory ran out the first time
+#[testing]
+fun walk_begin(ctx: ptr, key: view.View, generation: u64,
+    transaction: *storage.Transaction) bool {
+    var begun: storage.BeginResult = file_store.begin(ctx, key, generation);
+    if (begun.status == storage.FAILED) {
+        begun = file_store.begin(ctx, key, generation);
+    }
+    @transaction = begun.transaction;
+    ret begun.status == storage.SUCCESS;
+}
+
+# commits a transaction, once more if nothing had changed the first time. the
+# name of the second document's temporary may be what is refused, and then the
+# outcome is unknown and the store goes on from the new record
+#[testing]
+fun walk_commit(ctx: ptr, transaction: storage.Transaction) bool {
+    var status: storage.Status = file_store.commit(ctx, transaction);
+    if (status == storage.FAILED) {
+        status = file_store.commit(ctx, transaction);
+    }
+    ret status == storage.SUCCESS || status == storage.UNKNOWN;
+}
+
+# one life of a store in which any single allocation may be refused. a refused
+# step changes nothing, so the same step succeeds when it is taken again
+#[testing]
+fun walk_store(context: *StoreWalk, tracked: *testing.Testing) i32 {
+    val a:   *A.Allocator = testing.allocator_of(tracked);
+    val url: view.View    = view.view("https://example.com/acme/acct/7", 31);
+    var old: [1024]u8;
+    val len: usize        = from_hex(certificate_document(), ?old[0]);
+    fs.remove_file(context.account_path);
+    if (!fs_ok(fs.write_bytes(context.certificate_path, ?old[0], len, 384))) {
+        ret 1;
+    }
+    testing.arm(tracked);
+    var store: file_store.Store;
+    if (problem.failed(file_store.open_store(?store, a, context.account_path,
+        context.certificate_path))) {
+        if (testing.leaked(tracked) ||
+            problem.failed(file_store.open_store(?store, a,
+            context.account_path, context.certificate_path))) { ret 2; }
+    }
+    val ctx: ptr = (?store)::ptr;
+
+    # the certificate left pending is committed
+    var held: storage.CertificateSnapshot;
+    if (file_store.load_certificate(ctx, view.view("issue.example.com", 17),
+        ?held) != storage.SUCCESS || !held.has_pending) { ret 3; }
+    if (!walk_commit(ctx, held.transaction)) { ret 4; }
+    file_store.load_certificate(ctx, view.view("issue.example.com", 17),
+        ?held);
+    if (held.has_pending || held.current.generation != 2) { ret 5; }
+
+    # an account is saved, and one more is staged and dropped
+    var transaction: storage.Transaction;
+    if (!walk_begin(ctx, url, 0, ?transaction)) { ret 6; }
+    val first: account.Credentials = document_credentials(context.key,
+        context.contacts, file_store.secret_owner(?store), 1);
+    if (file_store.stage(ctx, transaction, first) != storage.SUCCESS &&
+        file_store.stage(ctx, transaction, first) != storage.SUCCESS) {
+        ret 7;
+    }
+    if (!walk_commit(ctx, transaction))         { ret 8; }
+    if (!walk_begin(ctx, url, 1, ?transaction)) { ret 9; }
+    val second: account.Credentials = document_credentials(context.key,
+        context.contacts, file_store.secret_owner(?store), 2);
+    if (file_store.stage(ctx, transaction, second) != storage.SUCCESS &&
+        file_store.stage(ctx, transaction, second) != storage.SUCCESS) {
+        ret 10;
+    }
+    val aborted: storage.Status = file_store.abort(ctx, transaction);
+    if (aborted != storage.SUCCESS && aborted != storage.UNKNOWN) { ret 11; }
+    var kept: storage.Snapshot;
+    if (file_store.load(ctx, url, ?kept) != storage.SUCCESS ||
+        kept.has_pending || kept.current.generation != 1 ||
+        !account.same(kept.current.account, first.account)) { ret 12; }
+
+    # a certificate is staged over the one held and committed
+    val third: storage.CertificateRecord = document_certificate(context.names,
+        context.chain, file_store.secret_owner(?store));
+    if (!walk_begin(ctx, third.storage_key, 2, ?transaction)) { ret 13; }
+    if (file_store.stage_certificate(ctx, transaction, third) !=
+        storage.SUCCESS &&
+        file_store.stage_certificate(ctx, transaction, third) !=
+        storage.SUCCESS) { ret 14; }
+    if (!walk_commit(ctx, transaction)) { ret 15; }
+
+    # the next transaction writes both documents again, so it settles a commit
+    # that only reached one
+    if (!walk_begin(ctx, url, 1, ?transaction)) { ret 19; }
+    file_store.abort(ctx, transaction);
+    file_store.close_store(?store);
+
+    # and what the documents say is what the store said
+    if (testing.leaked(tracked)) { ret 16; }
+    var pages: A.Allocator;
+    if (!fixed_ok(page.make(?pages)) ||
+        problem.failed(file_store.open_store(?store, ?pages,
+        context.account_path, context.certificate_path))) { ret 17; }
+    if (file_store.load(ctx, url, ?kept) != storage.SUCCESS ||
+        kept.has_pending || !account.same(kept.current.account,
+        first.account) || file_store.load_certificate(ctx, third.storage_key,
+        ?held) != storage.SUCCESS || held.has_pending ||
+        held.current.identifier_len != 2) { ret 18; }
+    file_store.close_store(?store);
+    ret 0;
+}
+
+test file_store__every_allocation_may_fail {
+    var account_bytes:     [512]u8;
+    var certificate_bytes: [512]u8;
+    if (!unique_path(?account_bytes[0], 512, "mach-acme-fs-walk-account")
+        || !unique_path(?certificate_bytes[0], 512, "mach-acme-fs-walk-cert")) { ret 99; }
+    var public_bytes:  [65]u8;
+    var private_bytes: [32]^u8;
+    var public_key:    jose.PublicKey;
+    var private_key:   jose.PrivateKey;
+    if (!es_keys(?public_key, ?private_key, ?private_bytes[0],
+        ?public_bytes[0])) { ret 98; }
+    var contacts: [2]view.View;
+    contacts[0] = view.view("mailto:one@example.com", 22);
+    contacts[1] = view.view("mailto:two@example.org", 22);
+    var chain: [80]u8;
+    var names: [2]identifier.Identifier;
+    names[0] = identifier.Identifier{kind: identifier.DNS,
+        value: view.view("*.issue.example.com", 19)};
+    names[1] = identifier.Identifier{kind: identifier.IP,
+        value: view.view("192.0.2.7", 9)};
+    var context: StoreWalk = StoreWalk{account_path: ?account_bytes[0],
+        certificate_path: ?certificate_bytes[0], key: public_key,
+        names:            ?names[0], contacts: ?contacts[0], chain: ?chain[0]};
+    val outcome: testing.Outcome = testing.walk[StoreWalk](?context,
+        walk_store);
+    fs.remove_file(?account_bytes[0]);
+    fs.remove_file(?certificate_bytes[0]);
+    ret outcome.code;
+}
+
+test file_store__documents_that_cannot_be_replaced {
+    var account_bytes:     [512]u8;
+    var certificate_bytes: [512]u8;
+    if (!unique_path(?account_bytes[0], 512, "mach-acme-fs-stuck-account")
+        || !unique_path(?certificate_bytes[0], 512, "mach-acme-fs-stuck-cert")) { ret 99; }
+    val account_path:     *u8 = ?account_bytes[0];
+    val certificate_path: *u8 = ?certificate_bytes[0];
+    var tracked:          testing.Testing;
+    if (!fixed_ok(testing.init(?tracked))) { ret 98; }
+    fin { testing.dnit(?tracked); }
+    var public_bytes:  [65]u8;
+    var private_bytes: [32]^u8;
+    var public_key:    jose.PublicKey;
+    var private_key:   jose.PrivateKey;
+    if (!es_keys(?public_key, ?private_key, ?private_bytes[0],
+        ?public_bytes[0])) { ret 97; }
+    var contacts: [2]view.View;
+    contacts[0] = view.view("mailto:one@example.com", 22);
+    contacts[1] = view.view("mailto:two@example.org", 22);
+    val url:   view.View = view.view("https://example.com/acme/acct/7", 31);
+    var store: file_store.Store;
+    if (problem.failed(file_store.open_store(?store,
+        testing.allocator_of(?tracked), account_path, certificate_path))) {
+        ret 1;
+    }
+    val ctx:         ptr = (?store)::ptr;
+    var transaction: storage.Transaction;
+    if (!walk_begin(ctx, url, 0, ?transaction)) { ret 2; }
+    if (file_store.stage(ctx, transaction, document_credentials(public_key,
+        ?contacts[0], file_store.secret_owner(?store), 1)) !=
+        storage.SUCCESS) { ret 3; }
+
+    # a directory where a document belongs refuses the rename. nothing has
+    # changed when that is the first document, and the commit can be repeated
+    var raw:     [1024]u8;
+    var raw_len: usize = 0;
+    var held:    storage.Snapshot;
+    if (!read_raw(account_path, ?raw[0], 1024, ?raw_len)) { ret 4; }
+    fs.remove_file(account_path);
+    if (!io_ok(fs.create_dir(account_path, 448))) { ret 5; }
+    if (file_store.commit(ctx, transaction) != storage.FAILED ||
+        file_store.load(ctx, url, ?held) != storage.NOT_FOUND ||
+        !held.has_pending) { ret 6; }
+    fs.remove_dir(account_path);
+
+    # it is unknown to the caller once the first document has changed, and the
+    # store goes on from the record that is now on disk
+    fs.remove_file(certificate_path);
+    if (!io_ok(fs.create_dir(certificate_path, 448))) { ret 7; }
+    if (file_store.commit(ctx, transaction) != storage.UNKNOWN ||
+        file_store.load(ctx, url, ?held) != storage.SUCCESS ||
+        held.has_pending || held.current.generation != 1) { ret 8; }
+    fs.remove_dir(certificate_path);
+    if (!walk_begin(ctx, url, 1, ?transaction) ||
+        file_store.abort(ctx, transaction) != storage.SUCCESS) { ret 9; }
+    file_store.close_store(?store);
+    if (!testing.clean(?tracked)) { ret 10; }
+    fs.remove_file(account_path);
+    fs.remove_file(certificate_path);
+    ret 0;
+}
+
+test file_store__aliases_and_close {
+    var account_bytes:     [512]u8;
+    var certificate_bytes: [512]u8;
+    if (!unique_path(?account_bytes[0], 512, "mach-acme-fs-alias-account")
+        || !unique_path(?certificate_bytes[0], 512, "mach-acme-fs-alias-cert")) { ret 99; }
+    val certificate_path: *u8 = ?certificate_bytes[0];
+    var tracked:          testing.Testing;
+    if (!fixed_ok(testing.init(?tracked))) { ret 98; }
+    fin { testing.dnit(?tracked); }
+    val a:   *A.Allocator = testing.allocator_of(?tracked);
+    var old: [1024]u8;
+    val len: usize        = from_hex(certificate_document(), ?old[0]);
+    if (!fs_ok(fs.write_bytes(certificate_path, ?old[0], len, 384))) { ret 97; }
+    var store: file_store.Store;
+    if (problem.failed(file_store.open_store(?store, a, ?account_bytes[0],
+        certificate_path))) { ret 1; }
+    val ctx:  ptr = (?store)::ptr;
+    var held: storage.CertificateSnapshot;
+    file_store.load_certificate(ctx, view.view("issue.example.com", 17),
+        ?held);
+
+    # the record itself, and every byte a loaded record points at
+    val size: usize = $size_of(file_store.Store);
+    val at:   usize = ctx::usize;
+    if (!file_store.aliases(ctx, ctx::*u8, size) ||
+        !file_store.aliases(ctx, (at + size - 1)::*u8, 1) ||
+        !file_store.aliases(ctx, (at - 1)::*u8, 2) ||
+        file_store.aliases(ctx, (at - 1)::*u8, 1) ||
+        file_store.aliases(ctx, (at + size)::*u8, 1) ||
+        file_store.aliases(ctx, ?old[0], 1024)) { ret 2; }
+    val current: *u8   = held.current.identifiers::*u8;
+    val pending: *u8   = held.pending.identifiers::*u8;
+    val block:   usize = 2 * $size_of(identifier.Identifier) + 17 + 26 + 80 +
+        19 + 9;
+    if (!file_store.aliases(ctx, current, block) ||
+        !file_store.aliases(ctx, held.current.chain_der.data, 80) ||
+        !file_store.aliases(ctx, held.pending.storage_key.data, 17) ||
+        !file_store.aliases(ctx, pending, 1)) { ret 3; }
+    # a range that only touches a block from either side is the store's too
+    if (!file_store.aliases(ctx, (current::usize - 8)::*u8, 9) ||
+        !file_store.aliases(ctx, (current::usize + block - 1)::*u8, 9) ||
+        file_store.aliases(ctx, (current::usize - 8)::*u8, 8) ||
+        file_store.aliases(ctx, (current::usize + block)::*u8, 8)) { ret 4; }
+
+    # the record that a commit replaces is no longer the store's
+    if (file_store.commit(ctx, held.transaction) != storage.SUCCESS ||
+        file_store.aliases(ctx, current, 1) ||
+        !file_store.aliases(ctx, pending, 1)) { ret 5; }
+
+    # a staged record is adopted for as long as its transaction lasts
+    var chain: [80]u8;
+    var names: [2]identifier.Identifier;
+    names[0] = identifier.Identifier{kind: identifier.DNS,
+        value: view.view("*.issue.example.com", 19)};
+    names[1] = names[0];
+    var transaction: storage.Transaction;
+    if (!walk_begin(ctx, view.view("issue.example.com", 17), 2,
+        ?transaction) ||
+        file_store.stage_certificate(ctx, transaction,
+        document_certificate(?names[0], ?chain[0],
+        file_store.secret_owner(?store))) != storage.SUCCESS ||
+        !file_store.aliases(ctx, ?chain[0], 80) ||
+        !file_store.aliases(ctx, (?names[0])::*u8, 1) ||
+        file_store.abort(ctx, transaction) != storage.SUCCESS ||
+        file_store.aliases(ctx, ?chain[0], 80)) { ret 6; }
+
+    # closing frees everything once, however often and in whatever state
+    file_store.close_store(?store);
+    if (!testing.clean(?tracked) || file_store.ready(ctx) ||
+        file_store.aliases(ctx, pending, 1)) { ret 7; }
+    file_store.close_store(?store);
+    file_store.close_store(nil);
+    var never: file_store.Store;
+    file_store.close_store(?never);
+    if (!problem.failed(file_store.open_store(?store, nil, ?account_bytes[0],
+        certificate_path))) { ret 8; }
+    if (problem.failed(file_store.open_store(?store, a, ?account_bytes[0],
+        certificate_path))) { ret 9; }
+    file_store.close_store(?store);
+    if (!testing.clean(?tracked)) { ret 10; }
+    fs.remove_file(?account_bytes[0]);
+    fs.remove_file(certificate_path);
     ret 0;
 }

@@ -171,7 +171,7 @@ pub fun prepare(manager: *storage.Manager, current: account.Credentials,
         current.account.status != account.VALID ||
         replacement.account.status != account.VALID ||
         private_key.secret_owner != replacement.secret_owner ||
-        !client.url_valid(key_change_url, 4096) || work.data == nil ||
+        !client.https_valid(key_change_url) || work.data == nil ||
         output.data == nil || !memory_range.valid(work.data, work.capacity) ||
         !memory_range.valid(output.data, output.capacity) ||
         memory_range.overlap(work.data, work.capacity, output.data,
@@ -272,6 +272,8 @@ pub fun prepare(manager: *storage.Manager, current: account.Credentials,
     if (problem.failed(encoded_key.error)) {
         ret abort_failed(manager, transaction, encoded_key.error);
     }
+    # the payload names the account and carries one key, and the nested request
+    # wraps it. an account url too long for them fails before anything is sent
     var payload: [8192]u8;
     var writer:  Writer = Writer{data: ?payload[0], cap: 8192, pos: 0};
     if (!bytes(?writer, "{\"account\":", 11) ||

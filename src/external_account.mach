@@ -18,10 +18,8 @@ pub def Algorithm: u8;
 pub val HS256: Algorithm = 1;
 pub val HS384: Algorithm = 2;
 
-pub val MAX_PROTECTED_BYTES: usize = 8192;
-pub val MAX_JWK_BYTES:       usize = jose.MAX_JWK_BYTES;
-pub val MAX_TAG_BYTES:       usize = hmac.SHA384_TAG_SIZE;
-pub val MAX_MAC_KEY_BYTES:   usize = 4096;
+pub val MAX_JWK_BYTES: usize = jose.MAX_JWK_BYTES;
+pub val MAX_TAG_BYTES: usize = hmac.SHA384_TAG_SIZE;
 
 pub rec Binding {
     algorithm:    Algorithm;
@@ -154,10 +152,9 @@ fun binding_valid(value: Binding) bool {
     ret (value.algorithm == HS256 || value.algorithm == HS384) &&
         value.secret_owner != nil && value.mac_key.data != nil &&
         value.secret_owner == value.mac_key.data &&
-        value.mac_key.len != 0 && value.mac_key.len <= MAX_MAC_KEY_BYTES &&
-        memory_range.valid(value.key_id.data,
-        value.key_id.len) && value.key_id.len != 0 &&
-        value.key_id.len <= 1024;
+        value.mac_key.len != 0 &&
+        memory_range.valid(value.key_id.data, value.key_id.len) &&
+        value.key_id.len != 0;
 }
 
 fun digest(value: view.View, output: *u8) bool {
@@ -299,7 +296,7 @@ pub fun operation_valid(value: Operation) bool {
 pub fun bound_to(value: Operation, account_key: jose.PublicKey,
     url: view.View) bool {
     var actual: [43]u8;
-    ret operation_valid(value) && client.url_valid(url, 4096) &&
+    ret operation_valid(value) && client.https_valid(url) &&
         digest_same(url, ?value.url_digest[0]) &&
         thumbprint(account_key, ?actual[0]) &&
         same(?actual[0], ?value.key_thumbprint[0], 43);
@@ -308,7 +305,7 @@ pub fun bound_to(value: Operation, account_key: jose.PublicKey,
 # work contains the canonical public signing input and tag
 pub fun encode(value: Binding, account_key: jose.PublicKey, url: view.View,
     work: contracts.Buffer, output: contracts.Buffer) Operation {
-    if (!binding_valid(value) || !client.url_valid(url, 4096) ||
+    if (!binding_valid(value) || !client.https_valid(url) ||
         work.data == nil || output.data == nil ||
         !memory_range.valid(work.data, work.capacity) ||
         !memory_range.valid(output.data, output.capacity)) {
@@ -350,11 +347,7 @@ pub fun encode(value: Binding, account_key: jose.PublicKey, url: view.View,
         ret failed(problem.LIMIT, problem.OUTPUT_TOO_SMALL,
             "external account protected header is too large");
     }
-    val protected_len: usize = protected.pos - protected_start;
-    if (protected_len > MAX_PROTECTED_BYTES) {
-        ret failed(problem.LIMIT, problem.OUTPUT_TOO_SMALL,
-            "external account protected header is too large");
-    }
+    val protected_len: usize  = protected.pos - protected_start;
     val signing_start: usize  = protected.pos;
     var signing:       Writer = Writer{data: work.data, cap: work.capacity,
         pos: signing_start};

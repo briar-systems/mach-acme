@@ -109,7 +109,7 @@ storage.
 
 External account bindings are encoded internally rather than delegated to an
 unverifiable callback. `external_account.Binding` selects HS256 or HS384 and
-carries a secret-qualified MAC key bounded by `MAX_MAC_KEY_BYTES`. Its
+carries a secret-qualified MAC key of any length but zero. Its
 `secret_owner` is a secret-qualified pointer and must equal the exact MAC-key
 pointer. The
 protected header binds `alg`, `kid`, and the exact `newAccount` URL. Its payload is
@@ -203,7 +203,7 @@ RFC 8555 defines them; IP identifiers are not, because RFC 8738 support is
 optional and many authorities reject them. A wildcard is only a leftmost `*.`
 label over a valid RFC 1123 name. Duplicate identifiers are rejected before the
 order is created, because the returned authorization list would be ambiguous.
-Timestamps are bounded RFC 3339 instants. Output cannot overlap the identifier
+Timestamps are RFC 3339 instants. Output cannot overlap the identifier
 array, identifier bytes, or the timestamp views.
 
 `order.begin_new` binds the exact payload digest and submits under the account
@@ -216,6 +216,10 @@ nonempty identifier array, an authorization array, and an HTTPS finalize URL.
 The certificate URL must be present exactly when the order is `valid`. Parsed
 identifiers are re-validated against the caller's policy, so an authority that
 echoes a wildcard a deployment forbade is rejected rather than accepted.
+`Limits.max_identifiers` and `Limits.max_challenges` are the caller's to set and
+start unlimited. The arrays the caller gives are the bound either way. The
+number of authorizations is the authority's choice (RFC 8555 section 7.1.3), so
+only their array bounds it.
 
 `order.parse_authorization` requires a known authorization status, an
 identifier object, and a bounded nonempty challenge array. The authority names
@@ -382,14 +386,16 @@ ordered, is refused. Callers run this before anything is written to durable
 storage, so a mismatched certificate never becomes the stored one.
 
 `certificate.parse_chain` decodes an `application/pem-certificate-chain` body
-into caller storage. Content outside a PEM block, an unterminated block, an
+into caller storage, which alone bounds the number of certificates and their
+size. Content outside a PEM block, an unterminated block, an
 empty block, and a body that does not fit the caller's storage all fail without
 publishing a chain. Decoded certificates point into caller storage, never into
 the response.
 
 `certificate.parse_alternates` reads RFC 8288 `Link` headers and retains only
 `rel="alternate"` targets. Each is validated as an HTTPS URL and copied into
-caller storage, so an alternate outlives the response fields it came from.
+caller storage, so an alternate outlives the response fields it came from. That
+storage bounds their number.
 
 `encode_finalize` and `encode_revoke` write the RFC 8555 section 7.4 and 7.6
 payloads exactly, with base64url and no padding. Revocation admits only the CRL
@@ -439,9 +445,20 @@ previous document exactly as it was, which is the path an exhausted disk also
 takes. Files are created owner-only and their directories owner-only, because
 durable ACME state includes account keys.
 
+A write that fails after the rename, because the directory could not be flushed,
+returns `STORAGE_UNKNOWN`: the new document is in place but may not outlive a
+power loss.
+
 `copy_document` validates the source completely before writing the
 destination, so a backup cannot capture a corrupt document and a restore cannot
 install one.
+
+Each of these takes an allocator. A document's buffer exists only for the read
+or the write, is as large as the document, and is wiped before it is freed, on
+every failure path too. `read_document` gives the payload to the caller, who
+gives it back with `document_free`. The declared length must be the file's own
+before any memory is taken for it, so a corrupt header cannot ask for more than
+the file holds.
 
 ## The file-backed store
 
@@ -458,16 +475,30 @@ a mismatch, so a writer working from a stale read is refused rather than
 overwriting a newer record. That check is what makes two writers over one store
 safe, and it holds across manager instances, threads, and processes.
 
-A staged record is copied into the store's own slots so it survives a restart.
+`open_store` takes the allocator the store uses until `close_store`, which frees
+every record still held. Each record has one block of memory of its own, exactly
+as large as the record, and it is freed when the record is replaced or dropped.
+Nothing in the store bounds a record's size, so the limits of whoever parsed it
+are the ones that hold. A count or a length inside a document is checked against
+what is left of the document before memory is taken for it.
+
+The views of a loaded record point into that block. They are good until the next
+commit or abort, or until the store is closed, so a caller that keeps a record
+longer copies it.
+
+A commit renders both documents before it writes either. It returns `FAILED` with
+nothing changed and the transaction still open when memory ran out or the first
+document could not be replaced, and it can be repeated. It returns `UNKNOWN` once
+a document has changed, and the store goes on from the new record.
+
+A staged record is copied into memory of the store's own so it survives a restart.
 The caller's own bytes are adopted for the life of the transaction, so the
 manager's ownership checks can be answered truthfully while the durable copy is
 what actually persists.
 
 The private key is never written to disk. The store persists public credential
 material and one opaque key identity, and the application's secret provider maps
-that identity back to its key material. A store's declared ceilings on URLs,
-contacts, keys, chains, and identifiers are refusals, not truncations: what is
-written is always what can be read back.
+that identity back to its key material.
 
 ## Renewal information
 
@@ -645,7 +676,15 @@ state.
 `client.Limits` bounds request bodies, response bodies, problem bodies, URL and
 nonce lengths, JSON scratch, JSON depth, JSON values, JSON key lengths, CAA entries,
 duplicate-key comparison work, problem subproblems, response header fields, retry count, and the transport
-timeout policy value. The caller's actual buffers may set tighter bounds.
+timeout policy value. The caller's actual buffers may set tighter bounds. Two of
+them have a ceiling: a nonce waits inside `SignedRequest`, whose 512 bytes bound
+`max_nonce_bytes`, and member names are compared on the stack, so
+`max_json_key_bytes` is at most 128. A URL may be as long as `max_url_bytes`
+says.
+
+A URL, contact or time of a response is checked in the JSON scratch that the tree
+leaves free, before anything is written to the caller's storage. Scratch that is
+too small for the longest of them returns `OUTPUT_TOO_SMALL`.
 
 `max_request_bytes` bounds the complete flattened JWS body, not only its raw
 payload. `prepare_signed` narrows the output capacity to that policy before the

@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** `file_store.open_store(store, a, account_path, certificate_path)` takes an allocator that must outlive the store, and `file_store.close_store(store)` frees what the store holds. A record takes memory of its own size and is freed when it is replaced, so a store no longer reserves room for the largest record and no longer refuses one for its size. The document format and `SCHEMA_VERSION` are the same, and documents of 0.24.0 read back (#156).
+- **Breaking:** the views of a record loaded from a file store are good until the next commit or abort, or until the store is closed (#156).
+- **Breaking:** `file_store.write_document(a, path, kind, payload)`, `read_document(a, path, kind, output)` and `copy_document(a, from, to, kind)` take an allocator in place of buffers and scratch. `file_store.document_free(a, value)` gives back a payload that was read. Every buffer is wiped before it is freed (#156).
+- **Breaking:** a file store's commit returns `FAILED`, with nothing changed and the transaction still open, when memory ran out or the first document could not be replaced. It returned `UNKNOWN` before. `write_document` returns `STORAGE_UNKNOWN` when the new document is in place but its directory could not be flushed (#156).
+- **Breaking:** these constants are gone, since the caller's limits and storage are the bound: `order.MAX_IDENTIFIERS`, `MAX_CHALLENGES` and `MAX_TIME_BYTES`, `certificate.MAX_CERTIFICATE_BYTES`, `MAX_CHAIN_LENGTH`, `MAX_ALTERNATES`, `MAX_CSR_BYTES` and `MAX_SPKI_BYTES`, `account.MAX_CONTACTS` and `MAX_CONTACT_BYTES`, `external_account.MAX_PROTECTED_BYTES` and `MAX_MAC_KEY_BYTES`, `renewal_info.MAX_CERTIFICATE_ID_BYTES` and `MAX_TIME_BYTES`, and every `file_store.MAX_*` (#156).
+- **Breaking:** `order.limits_default` leaves `max_identifiers` and `max_challenges` unlimited, so the storage given to `order.parse` and `parse_authorization` is the bound. The number of authorizations is held to its storage alone (#156).
+- **Breaking:** `max_url_bytes` has no ceiling in the client, order and account limits, and neither do the contact limits. The URLs, contacts and times of a response are checked in the JSON scratch that the tree leaves free, and a scratch too small for that returns `OUTPUT_TOO_SMALL` (#156).
+- **Breaking:** `renewal_info.certificate_id` needs room for what the certificate's key identifier and serial encode to, which is 64 bytes for twenty bytes each, and takes longer ones when there is room (#156).
+- **Breaking:** the delays, leads, attempts and checks of `poll.Policy`, `renewal.Policy` and `challenge.PropagationPolicy` have no ceiling (#156).
+
+### Added
+
+- `client.https_valid` tells whether a URL of any length is one an ACME resource may have (#156).
+- `json.decode_text` decodes a string into the scratch a document's tree left free (#156).
+
 ## [0.24.0] - 2026-12-26
 
 ### Changed

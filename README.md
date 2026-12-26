@@ -144,16 +144,16 @@ ACME byte, URL, status, and header passes through unchanged.
 `account.encode` creates each RFC 8555 account payload. `account.begin` selects
 JWK authentication for creation and lookup and account URL authentication for
 updates. `account.parse` validates a successful account representation into
-caller-owned text and contact storage. Encoding measures the complete bounded
-request before writing directly to caller output, so every admitted 64-contact,
-4096-byte-per-contact request is representable. Contact values use strict URI
+caller-owned text and contact storage. Encoding measures the complete request
+before writing directly to caller output, so any number of contacts of any length
+is representable in a large enough output. Contact values use strict URI
 syntax, including complete percent escapes and constrained `mailto` addresses.
 `storage.begin_save` stages the first account credential or a same-generation
 account metadata update through the durable transaction boundary.
 
 `external_account.encode` creates the nested flattened JWS required by a CA's
 external account binding policy. A binding selects HS256 or HS384 and carries a
-bounded secret-qualified key whose owner pointer must be that exact key pointer.
+secret-qualified key of any length whose owner pointer must be that exact key pointer.
 The returned operation binds the encoded bytes, algorithm, account-key
 thumbprint, and `newAccount` URL. `account.encode` accepts that operation, not
 untrusted JSON, and `account.begin` binds the outer request to the same signer.
@@ -171,8 +171,8 @@ transaction.
 
 ## Orders and authorizations
 
-`order.encode` writes a bounded `newOrder` payload from a caller-owned
-identifier array. Admission is an explicit `identifier.Policy` rather than a
+`order.encode` writes a `newOrder` payload from a caller-owned identifier array.
+Admission is an explicit `identifier.Policy` rather than a
 library default, so a deployment that cannot answer DNS-01 never silently
 orders a wildcard, and RFC 8738 IP identifiers stay opt-in. DNS names use
 strict RFC 1123 syntax, wildcards are only a leftmost `*.` label, and duplicate
@@ -185,10 +185,12 @@ retrieval. `order.parse` accepts the 201 creation response with its `Location`
 and the 200 poll response against a known order URL, and requires the
 certificate URL to appear exactly when the order is `valid`.
 `order.parse_authorization` decodes the identifier, wildcard flag, expiry, and
-bounded challenge list. A challenge type this build does not implement is
-retained with a zero kind so selection can skip it without failing the whole
-authorization. An embedded `error` object is copied into caller storage, so a
-partial failure survives the response that carried it.
+challenge list. `Limits.max_identifiers` and `Limits.max_challenges` are the
+caller's to set, and the storage given is the bound otherwise. A challenge type
+this build does not implement is retained with a zero kind so selection can
+skip it without failing the whole authorization. An embedded `error` object is
+copied into caller storage, so a partial failure survives the response that
+carried it.
 
 `order.select_challenge` and `order.challenge_admissible` are pure decisions
 over an already parsed authorization. RFC 8555 section 7.1.3 admits only DNS-01
@@ -277,6 +279,10 @@ or the complete new one, and a write that fails leaves the previous one exactly
 as it was. Durable ACME state includes account keys, so files are created
 owner-only and their directories owner-only.
 
+Reads and writes take an allocator, and their buffers are as large as the document,
+live only for the call, and are wiped before they are freed. `document_free` gives
+back the payload that `read_document` returned.
+
 `read_document` validates the magic, the schema version, the record kind, the
 declared length, and the payload digest before publishing any payload. A
 truncated, corrupt, foreign, or future-versioned document is reported, never
@@ -291,6 +297,19 @@ so a writer working from a stale read is refused rather than overwriting a
 newer record. A staged record that was never committed is recovered as pending
 with the committed record untouched — which is what an interrupted process
 looks like on the next run.
+
+`open_store` takes an allocator, which must outlive the store. A record takes
+memory of its own size and gives it back when it is replaced, and `close_store`
+frees what is left. The views of a loaded record are good until the next commit
+or abort, or until the store is closed.
+
+```mach
+var store: file_store.Store;
+val opened: problem.Error = file_store.open_store(?store, a,
+    "/var/lib/example/account.acme", "/var/lib/example/certificate.acme");
+if (problem.failed(opened)) { ret opened; }
+fin { file_store.close_store(?store); }
+```
 
 The private key is never written. The store persists public credential
 material and one opaque key identity, and the application's secret provider

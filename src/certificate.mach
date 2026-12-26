@@ -24,12 +24,9 @@ pub val ECDSA_P256_SHA256: Algorithm = 1;
 pub val ED25519:           Algorithm = 2;
 pub val RSA_SHA256:        Algorithm = 3;
 
-pub val MAX_CERTIFICATE_BYTES: usize = 65536;
-pub val MAX_CHAIN_LENGTH:      usize = 10;
-pub val MAX_ALTERNATES:        usize = 8;
-pub val MAX_CSR_BYTES:         usize = 16384;
-pub val MAX_SPKI_BYTES:        usize = 2048;
-pub val MAX_SIGNATURE_BYTES:   usize = 1024;
+# what a request signer may write. it is twice the largest rsa signature
+# mach-crypto makes, and the other algorithms here sign in fewer bytes
+pub val MAX_SIGNATURE_BYTES: usize = 1024;
 
 pub def Reason: u8;
 
@@ -291,13 +288,12 @@ fun signer_valid[C](value: CsrSigner[C]) bool {
         value.algorithm == RSA_SHA256) &&
         memory_range.valid(value.public_key_der.data,
         value.public_key_der.len) &&
-        value.public_key_der.len != 0 &&
-        value.public_key_der.len <= MAX_SPKI_BYTES;
+        value.public_key_der.len != 0;
 }
 
 fun names_valid(names: *identifier.Identifier, len: usize,
     policy: identifier.Policy) bool {
-    if (len == 0 || len > 100) { ret false; }
+    if (len == 0) { ret false; }
     var item_bytes: usize = 0;
     if (!memory_range.size(len, $size_of(identifier.Identifier),
         ?item_bytes) ||
@@ -368,7 +364,6 @@ pub fun encode_csr[C](names: *identifier.Identifier, len: usize,
     if (work.data == nil || output.data == nil ||
         !memory_range.valid(work.data, work.capacity) ||
         !memory_range.valid(output.data, output.capacity) ||
-        work.capacity > MAX_CSR_BYTES || output.capacity > MAX_CSR_BYTES ||
         memory_range.overlap(work.data, work.capacity, output.data,
         output.capacity) ||
         !signer_valid[C](signer) || !names_valid(names, len, policy) ||
@@ -568,7 +563,7 @@ pub fun parse_certificate(der: view.View, names: *identifier.Identifier,
     capacity: usize, output: *Parsed) problem.Error {
     var item_bytes: usize = 0;
     if (!memory_range.valid(der.data, der.len) || der.len == 0 ||
-        der.len > MAX_CERTIFICATE_BYTES || output == nil ||
+        output == nil ||
         !memory_range.valid(output::*u8, $size_of(Parsed)) ||
         capacity == 0 ||
         !memory_range.size(capacity, $size_of(identifier.Identifier),
@@ -806,15 +801,47 @@ fun base64_byte(value: u8) bool {
         value == '=';
 }
 
+# pem characters decoded at a time. a multiple of four, so every step but the
+# last of a block decodes to whole bytes
+val PEM_STEP: usize = 256;
+
+# one certificate being decoded into the caller's storage
+rec PemBlock {
+    pending:     [PEM_STEP]u8;
+    pending_len: usize;
+    data:        *u8;
+    capacity:    usize;
+    written:     usize;
+}
+
+# decodes the characters held back so far onto the end of the block
+fun pem_flush(block: *PemBlock) usize {
+    val written: usize = base64.decode(?block.pending[0], block.pending_len,
+        ?block.data[block.written], block.capacity - block.written);
+    block.written     = block.written + written;
+    block.pending_len = 0;
+    ret written;
+}
+
+# adds one character. a full step is decoded once another character follows
+# it, and then it must be free of padding, which only the last step may hold
+fun pem_put(block: *PemBlock, value: u8) bool {
+    if (block.pending_len == PEM_STEP &&
+        pem_flush(block) != PEM_STEP / 4 * 3) { ret false; }
+    block.pending[block.pending_len] = value;
+    block.pending_len                = block.pending_len + 1;
+    ret true;
+}
+
 # splits an application/pem-certificate-chain body into der certificates. each
 # certificate is decoded into caller storage and never points at the response.
+# the storage given bounds the number of certificates and their size.
 pub fun parse_chain(body: view.View, certificates: *Certificate,
     capacity: usize, der_storage: *u8, der_capacity: usize,
     output: *Chain) problem.Error {
     var item_bytes: usize = 0;
     if (!memory_range.valid(body.data, body.len) || body.len == 0 ||
-        body.len > MAX_CERTIFICATE_BYTES * MAX_CHAIN_LENGTH ||
-        capacity == 0 || capacity > MAX_CHAIN_LENGTH ||
+        capacity == 0 ||
         !memory_range.size(capacity, $size_of(Certificate), ?item_bytes) ||
         !memory_range.valid(certificates::*u8, item_bytes) ||
         der_storage == nil ||
@@ -832,12 +859,11 @@ pub fun parse_chain(body: view.View, certificates: *Certificate,
         ret problem.local_code(problem.PROTOCOL, problem.INVALID_INPUT,
             "invalid certificate chain inputs");
     }
-    val begin:   str   = "-----BEGIN CERTIFICATE-----";
-    val finish:  str   = "-----END CERTIFICATE-----";
-    var count:   usize = 0;
-    var cursor:  usize = 0;
-    var used:    usize = 0;
-    var encoded: [65536]u8;
+    val begin:  str   = "-----BEGIN CERTIFICATE-----";
+    val finish: str   = "-----END CERTIFICATE-----";
+    var count:  usize = 0;
+    var cursor: usize = 0;
+    var used:   usize = 0;
     for (cursor < body.len) {
         if (!literal_at(body, cursor, begin, 27)) {
             # only whitespace may separate or surround the blocks
@@ -851,8 +877,11 @@ pub fun parse_chain(body: view.View, certificates: *Certificate,
             cnt;
         }
         cursor = cursor + 27;
-        var encoded_len: usize = 0;
-        var closed:      bool  = false;
+        var block: PemBlock;
+        block.data     = ?der_storage[used];
+        block.capacity = der_capacity - used;
+        var fits:   bool = true;
+        var closed: bool = false;
         for (cursor < body.len && !closed) {
             if (literal_at(body, cursor, finish, 25)) {
                 cursor = cursor + 25;
@@ -865,15 +894,14 @@ pub fun parse_chain(body: view.View, certificates: *Certificate,
                 cursor = cursor + 1;
                 cnt;
             }
-            if (!base64_byte(current) || encoded_len == 65536) {
+            if (!base64_byte(current)) {
                 ret problem.local_code(problem.PROTOCOL, problem.INVALID_INPUT,
                     "certificate chain has a malformed pem body");
             }
-            encoded[encoded_len] = current;
-            encoded_len          = encoded_len + 1;
-            cursor               = cursor + 1;
+            if (fits) { fits = pem_put(?block, current); }
+            cursor = cursor + 1;
         }
-        if (!closed || encoded_len == 0) {
+        if (!closed || (fits && block.pending_len == 0)) {
             ret problem.local_code(problem.PROTOCOL, problem.INVALID_INPUT,
                 "certificate chain has an unterminated pem block");
         }
@@ -881,16 +909,14 @@ pub fun parse_chain(body: view.View, certificates: *Certificate,
             ret problem.local_code(problem.LIMIT, problem.OUTPUT_TOO_SMALL,
                 "certificate chain storage is too small");
         }
-        val written: usize = base64.decode(?encoded[0], encoded_len,
-            ?der_storage[used], der_capacity - used);
-        if (written == 0) {
+        if (!fits || pem_flush(?block) == 0) {
             ret problem.local_code(problem.PROTOCOL, problem.OUTPUT_TOO_SMALL,
                 "certificate chain body is not decodable into storage");
         }
         certificates[count] = Certificate{
-            der: view.view(?der_storage[used], written)
+            der: view.view(block.data, block.written)
         };
-        used  = used + written;
+        used  = used + block.written;
         count = count + 1;
     }
     if (count == 0) {
@@ -906,7 +932,7 @@ pub fun parse_chain(body: view.View, certificates: *Certificate,
 pub fun verify_issued(value: Chain, requested: *identifier.Identifier,
     len: usize, names: *identifier.Identifier, capacity: usize,
     output: *Parsed) problem.Error {
-    if (value.len == 0 || value.len > MAX_CHAIN_LENGTH) {
+    if (value.len == 0) {
         ret problem.local_code(problem.PROTOCOL, problem.INVALID_INPUT,
             "certificate chain is empty");
     }
@@ -927,6 +953,9 @@ pub fun verify_issued(value: Chain, requested: *identifier.Identifier,
     @output = parsed;
     ret problem.none();
 }
+
+# the longest input whose base64 form and its frame still have a length
+val MAX_ENCODED_SOURCE: usize = 0xbfffffffffffff00;
 
 fun base64url_len(len: usize) usize {
     val whole:     usize = len / 3;
@@ -955,7 +984,7 @@ pub fun encode_finalize(csr: view.View, output: contracts.Buffer) Operation {
     if (output.data == nil ||
         !memory_range.valid(output.data, output.capacity) ||
         !memory_range.valid(csr.data, csr.len) || csr.len == 0 ||
-        csr.len > MAX_CSR_BYTES ||
+        csr.len > MAX_ENCODED_SOURCE ||
         memory_range.overlap(output.data, output.capacity, csr.data,
         csr.len)) {
         ret failed(problem.PROTOCOL, problem.INVALID_INPUT,
@@ -963,7 +992,10 @@ pub fun encode_finalize(csr: view.View, output: contracts.Buffer) Operation {
     }
     val body:  usize = base64url_len(csr.len);
     val total: usize = 8 + body + 2;
-    if (output.capacity < total) {
+    # the encoder writes a terminator and wants room for padding, and what
+    # follows the text here covers both except after a lone trailing byte
+    if (output.capacity < total ||
+        output.capacity - 8 < base64.encoded_len(csr.len)) {
         ret failed(problem.LIMIT, problem.OUTPUT_TOO_SMALL,
             "finalize output is too small");
     }
@@ -1001,7 +1033,7 @@ pub fun encode_revoke(der: view.View, reason: Reason,
     if (output.data == nil ||
         !memory_range.valid(output.data, output.capacity) ||
         !memory_range.valid(der.data, der.len) || der.len == 0 ||
-        der.len > MAX_CERTIFICATE_BYTES || !reason_valid(reason) ||
+        der.len > MAX_ENCODED_SOURCE || !reason_valid(reason) ||
         memory_range.overlap(output.data, output.capacity, der.data,
         der.len)) {
         ret failed(problem.PROTOCOL, problem.INVALID_INPUT,
@@ -1168,9 +1200,9 @@ pub fun parse_alternates(response: client.Response, max_url_bytes: usize,
     var item_bytes: usize = 0;
     if (response.fields == nil || output == nil ||
         !memory_range.valid(output::*u8, $size_of(Alternates)) ||
-        limit == 0 || limit > MAX_ALTERNATES || storage == nil ||
+        limit == 0 || storage == nil ||
         capacity == 0 || !memory_range.valid(storage, capacity) ||
-        max_url_bytes == 0 || max_url_bytes > 4096 ||
+        max_url_bytes == 0 ||
         !memory_range.size(limit, $size_of(view.View), ?item_bytes) ||
         !memory_range.valid(urls::*u8, item_bytes) ||
         memory_range.overlap(storage, capacity, urls::*u8, item_bytes) ||
@@ -1204,7 +1236,7 @@ pub fun parse_alternates(response: client.Response, max_url_bytes: usize,
 pub fun renewal_id_parts(der: view.View, key_id: *view.View,
     serial: *view.View) problem.Error {
     if (!memory_range.valid(der.data, der.len) || der.len == 0 ||
-        der.len > MAX_CERTIFICATE_BYTES || key_id == nil || serial == nil) {
+        key_id == nil || serial == nil) {
         ret problem.local_code(problem.PROTOCOL, problem.INVALID_INPUT,
             "invalid renewal identifier inputs");
     }
@@ -1234,6 +1266,7 @@ pub fun renewal_id_parts(der: view.View, key_id: *view.View,
                 "tbsCertificate has no serial number");
         }
     }
+    # rfc 5280 section 4.1.2.2 holds a serial number to twenty octets
     if (tag != TAG_INTEGER || content.len == 0 || content.len > 20) {
         ret problem.local_code(problem.PROTOCOL, problem.INVALID_INPUT,
             "certificate serial number is invalid");

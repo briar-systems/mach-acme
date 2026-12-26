@@ -19,8 +19,11 @@ pub val ES256: Algorithm = 1;
 pub val EDDSA: Algorithm = 2;
 pub val PS256: Algorithm = 3;
 
+# both follow from the largest rsa modulus mach-crypto takes, 512 bytes: a
+# signature is as long as the modulus, and the jwk of such a key is its base64
+# text, an exponent and the member names
 pub val MAX_JWK_BYTES:       usize = 1536;
-pub val MAX_SIGNATURE_BYTES: usize = 512;
+pub val MAX_SIGNATURE_BYTES: usize = signature.RSA_MAX_MODULUS_SIZE;
 pub val THUMBPRINT_BYTES:    usize = 43;
 
 pub rec Operation {

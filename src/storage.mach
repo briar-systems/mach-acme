@@ -844,7 +844,7 @@ pub fun recover(manager: *Manager, account_url: view.View,
     output: *Snapshot) problem.Error {
     if (!manager_ready(manager) || output == nil ||
         !memory_range.valid(output::*u8, $size_of(Snapshot)) ||
-        !client.url_valid(account_url, 4096) ||
+        !client.https_valid(account_url) ||
         memory_range.overlap(output::*u8, $size_of(Snapshot),
         account_url.data, account_url.len) ||
         memory_range.overlap(output::*u8, $size_of(Snapshot),
@@ -1436,14 +1436,13 @@ pub fun abort_write(manager: *Manager, value: Write) problem.Error {
 
 fun certificate_record_valid(value: CertificateRecord) bool {
     if (value.generation == 0 || value.private_key_owner == nil ||
-        value.chain_len == 0 || value.chain_len > 10 ||
-        value.identifier_len == 0 || value.identifier_len > 100 ||
-        value.storage_key.len == 0 || value.storage_key.len > 4096 ||
+        value.chain_len == 0 || value.identifier_len == 0 ||
+        value.storage_key.len == 0 ||
         value.not_after_unix <= value.not_before_unix ||
         !memory_range.valid(value.storage_key.data, value.storage_key.len) ||
         !memory_range.valid(value.chain_der.data, value.chain_der.len) ||
         value.chain_der.len == 0 ||
-        !client.url_valid(value.certificate_url, 4096)) { ret false; }
+        !client.https_valid(value.certificate_url)) { ret false; }
     var item_bytes: usize = 0;
     if (!memory_range.size(value.identifier_len,
         $size_of(identifier.Identifier), ?item_bytes) ||

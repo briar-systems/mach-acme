@@ -19,19 +19,23 @@ use std.types.view;
 use fuzz.protocol;
 use fuzz.verdict;
 
-val NAMES:      usize = 16;
-val DER_BYTES:  usize = 16384;
-val TEXT_BYTES: usize = 16384;
+val NAMES:        usize = 16;
+val DER_BYTES:    usize = 16384;
+val TEXT_BYTES:   usize = 16384;
+val CHAIN_LENGTH: usize = 10;
+val ALTERNATES:   usize = 8;
+# room for a key identifier and a serial of twenty bytes each
+val ID_BYTES: usize = 64;
 
 var names:        [NAMES]identifier.Identifier;
-var certificates: [certificate.MAX_CHAIN_LENGTH]certificate.Certificate;
+var certificates: [CHAIN_LENGTH]certificate.Certificate;
 var der:          [DER_BYTES]u8;
 var chain:        certificate.Chain;
-var id:           [renewal_info.MAX_CERTIFICATE_ID_BYTES]u8;
+var id:           [ID_BYTES]u8;
 var text:         [TEXT_BYTES]u8;
-var urls:         [certificate.MAX_ALTERNATES]view.View;
+var urls:         [ALTERNATES]view.View;
 var alternates:   certificate.Alternates;
-var items:        [certificate.MAX_ALTERNATES]field.Field;
+var items:        [ALTERNATES]field.Field;
 
 fun unpadded(len: usize) usize {
     val whole:     usize = len / 3;
@@ -83,7 +87,7 @@ fun leaf(data: *u8, len: usize, outcome: *u64) bool {
     var serial: view.View;
     val parts:  problem.Error          = certificate.renewal_id_parts(encoded, ?key_id, ?serial);
     val named:  renewal_info.Operation = renewal_info.certificate_id(encoded,
-        contracts.Buffer{data: ?id[0], capacity: renewal_info.MAX_CERTIFICATE_ID_BYTES});
+        contracts.Buffer{data: ?id[0], capacity: ID_BYTES});
     if (problem.failed(parts)) {
         @outcome = verdict.mix(@outcome, (parts.kind::u64 << 8) | parts.code::u64);
         # the identifier is built from the parts, so it cannot exist without them
@@ -98,16 +102,13 @@ fun leaf(data: *u8, len: usize, outcome: *u64) bool {
         @outcome = verdict.mix(@outcome, (named.error.kind::u64 << 8) |
             named.error.code::u64);
         # only parts whose encoding outgrows the output are refused, and the
-        # encoder asks for room for a padded, terminated encoding
-        val bound:     usize = renewal_info.MAX_CERTIFICATE_ID_BYTES;
-        val key_bytes: usize = unpadded(key_id.len);
-        ret terminated(key_id.len) > bound || key_bytes >= bound - 2 ||
-            terminated(serial.len) > bound - key_bytes - 1;
+        # encoder asks for room for a padded, terminated encoding of each
+        ret terminated(key_id.len) + terminated(serial.len) > ID_BYTES;
     }
     # the identifier is base64url(key id) "." base64url(serial), unpadded
     val dot: usize = unpadded(key_id.len);
     if (named.written != dot + 1 + unpadded(serial.len) ||
-        named.written > renewal_info.MAX_CERTIFICATE_ID_BYTES ||
+        named.written > ID_BYTES ||
         named.value.data::*u8 != ?id[0] || named.value.len != named.written ||
         id[dot] != '.') { ret false; }
     var i: usize = 0;
@@ -130,7 +131,7 @@ pub fun answer(data: *u8, len: usize) verdict.Verdict {
 pub fun answer_chain(data: *u8, len: usize) verdict.Verdict {
     verdict.fill((?chain)::*u8, $size_of(certificate.Chain), 0xa5);
     val result: problem.Error = certificate.parse_chain(view.view(data, len),
-        ?certificates[0], certificate.MAX_CHAIN_LENGTH, ?der[0], DER_BYTES, ?chain);
+        ?certificates[0], CHAIN_LENGTH, ?der[0], DER_BYTES, ?chain);
     if (problem.failed(result)) {
         if (!verdict.untouched((?chain)::*u8, $size_of(certificate.Chain), 0xa5)) {
             ret verdict.violated("chain: a refused chain wrote its output");
@@ -138,7 +139,7 @@ pub fun answer_chain(data: *u8, len: usize) verdict.Verdict {
         ret verdict.answered((result.kind::u64 << 8) | result.code::u64);
     }
     verdict.accept();
-    if (chain.len == 0 || chain.len > certificate.MAX_CHAIN_LENGTH ||
+    if (chain.len == 0 || chain.len > CHAIN_LENGTH ||
         chain.certificates != ?certificates[0]) {
         ret verdict.violated("chain: an accepted chain is empty or overran its storage");
     }
@@ -163,12 +164,12 @@ pub fun answer_chain(data: *u8, len: usize) verdict.Verdict {
 
 # the input is one Link field value per line
 pub fun answer_alternates(data: *u8, len: usize) verdict.Verdict {
-    var headers: field.Fields = field.init(?items[0], certificate.MAX_ALTERNATES,
-        field.limits(certificate.MAX_ALTERNATES, 65536, 256, 8192));
+    var headers: field.Fields = field.init(?items[0], ALTERNATES,
+        field.limits(ALTERNATES, 65536, 256, 8192));
     var start: usize = 0;
     var i:     usize = 0;
     for (i <= len) {
-        if (i == len || (data[i] == '\n' && headers.len + 1 < certificate.MAX_ALTERNATES)) {
+        if (i == len || (data[i] == '\n' && headers.len + 1 < ALTERNATES)) {
             val added: field.AddStatus = field.append(?headers, field.Field{
                 name:  view.view("Link", 4),
                 value: view.view(?data[start], i - start), sensitive: false
@@ -182,7 +183,7 @@ pub fun answer_alternates(data: *u8, len: usize) verdict.Verdict {
     verdict.fill((?alternates)::*u8, $size_of(certificate.Alternates), 0xa5);
     val result: problem.Error = certificate.parse_alternates(
         protocol.response(status.OK, ?headers, nil, 0), 4096, ?text[0], TEXT_BYTES,
-        ?urls[0], certificate.MAX_ALTERNATES, ?alternates);
+        ?urls[0], ALTERNATES, ?alternates);
     if (problem.failed(result)) {
         if (!verdict.untouched((?alternates)::*u8, $size_of(certificate.Alternates), 0xa5)) {
             ret verdict.violated("alternates: a refused Link field wrote its output");
@@ -191,7 +192,7 @@ pub fun answer_alternates(data: *u8, len: usize) verdict.Verdict {
     }
     verdict.accept();
     # every alternate is an https url copied into the text storage
-    if (alternates.len > certificate.MAX_ALTERNATES || alternates.urls != ?urls[0]) {
+    if (alternates.len > ALTERNATES || alternates.urls != ?urls[0]) {
         ret verdict.violated("alternates: the alternates overran their storage");
     }
     i = 0;

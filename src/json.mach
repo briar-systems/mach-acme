@@ -41,10 +41,16 @@ pub rec Limits {
     max_key_comparisons: usize;
 }
 
+# a parsed document. its tree lives in the caller's scratch, and `spare` is what
+# the tree left of that scratch, which decode_text works in. `short` is set
+# once the spare could not hold a text
 pub rec Document {
-    root:  JV.Value;
-    error: problem.Error;
-    valid: bool;
+    root:      JV.Value;
+    error:     problem.Error;
+    valid:     bool;
+    spare:     *u8;
+    spare_len: usize;
+    short:     bool;
 }
 
 fun invalid(code: problem.Code, detail: str) Document {
@@ -317,7 +323,32 @@ pub fun parse(input: view.View, scratch: *u8, scratch_capacity: usize,
         ret invalid(problem.MALFORMED_JSON,
             "json tree violates depth, value, key, or uniqueness limits");
     }
-    ret Document{root: root, error: problem.none(), valid: true};
+    val spare_len: usize = F.remaining(?state);
+    ret Document{root: root, error: problem.none(), valid: true,
+        spare: ?scratch[scratch_capacity - spare_len], spare_len: spare_len,
+        short: false};
+}
+
+# decode a string into the scratch its document left unused, to look at a value
+# before anything of the caller's is written
+# ---
+# document: a valid document
+# value:    the string, nil when it is absent
+# output:   the text, good until the next call on the same document
+# ret:      whether the value is a string that decodes and fits. the document's
+#           `short` says when it was only the room that was missing
+pub fun decode_text(document: *Document, value: *JV.Value,
+    output: *view.View) bool {
+    if (value == nil || JV.value_kind(value) != JV.STRING) { ret false; }
+    val decoded: res[usize, JE.JsonError] = JD.value_string_decode(value,
+        document.spare, document.spare_len);
+    if (sel decoded.err) { ret false; }
+    if (decoded.ok > document.spare_len) {
+        document.short = true;
+        ret false;
+    }
+    @output = view.view(document.spare, decoded.ok);
+    ret true;
 }
 
 fun key_equals(object: *JV.Value, index: usize, expected: str) bool {
